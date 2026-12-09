@@ -12,6 +12,7 @@ from rest_framework import serializers
 
 from ..models import CoinTransaction, Conversation, ChatMessage, SupplierExecutive, Supplier, Company, Users, DeviceFCMToken, EndUser, SupplierOrder, SupplierOrderItem, SupplierProduct, Products
 from ..fcm_utils import notify_chat_message, notify_new_order, notify_order_status, notify_bill_sent
+from ..serializers import build_company_logo_url
 
 
 
@@ -325,8 +326,7 @@ def get_enduser_conversations(request, enduser_id):
                 'company_name': conv.company.companyname,
                 'company_phone': comp_ph,
                 'phone': comp_ph,
-                'company_phone': comp_ph,
-                'phone': comp_ph,
+                'company_logo_url': build_company_logo_url(conv.company, request),
                 'updated_at': conv.updated_at,
                 'last_message': last_message.text_content if last_message else None,
                 'last_message_sender': last_message.sender_type if last_message else None,
@@ -377,6 +377,7 @@ def get_executive_conversations(request, executive_id):
                 'conversation_id': conv.id,
                 'company_id': conv.company.companyid,
                 'company_name': conv.company.companyname,
+                'company_logo_url': build_company_logo_url(conv.company, request),
                 'updated_at': conv.updated_at,
                 'last_message': last_message.text_content if last_message else None,
                 'last_message_sender': last_message.sender_type if last_message else None,

@@ -1,11 +1,15 @@
+import uuid
+from django.core.files.storage import default_storage
 from rest_framework import status
-from rest_framework.decorators import api_view, authentication_classes, permission_classes
+from rest_framework.decorators import api_view, authentication_classes, permission_classes, parser_classes
+from rest_framework.parsers import JSONParser, MultiPartParser, FormParser
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from drf_spectacular.utils import extend_schema, OpenApiResponse, inline_serializer
 from rest_framework import serializers
 
 from ..models import Company, Users, EndUser, Supplieruser, Supplier, CoinTransaction
+from ..serializers import build_company_logo_url
 from ..password_utils import hash_password, verify_and_upgrade_password
 from ..api_auth import issue_access_token
 from ..api_auth import RoleTokenAuthentication
@@ -247,6 +251,7 @@ def login_user(request):
                 'companyid': company.companyid if company else None,
                 'companyname': company.companyname if company else '',
                 'companyphonenumber': str(company.companyphonenumber) if company and company.companyphonenumber else '',
+                'companylogourl': build_company_logo_url(company, request),
             }, status=status.HTTP_200_OK)
         else:
             return Response({'error': 'Incorrect password.'}, status=status.HTTP_401_UNAUTHORIZED)
@@ -261,6 +266,8 @@ def login_user(request):
             "userid": serializers.IntegerField(),
             "companyname": serializers.CharField(required=False),
             "companyphonenumber": serializers.CharField(required=False),
+            "companylogo": serializers.ImageField(required=False),
+            "remove_logo": serializers.BooleanField(required=False),
         }
     ),
     responses={200: OpenApiResponse(description="Company updated successfully"), 400: OpenApiResponse(description="Bad request"), 404: OpenApiResponse(description="Not found")}
@@ -268,6 +275,7 @@ def login_user(request):
 @api_view(['POST'])
 @authentication_classes([RoleTokenAuthentication])
 @permission_classes([IsAuthenticated])
+@parser_classes([MultiPartParser, FormParser, JSONParser])
 def update_company(request):
     data = request.data
     user_id = data.get('userid')
@@ -282,12 +290,37 @@ def update_company(request):
         user = Users.objects.get(userid=user_id)
         company = user.companyid
         if company:
-            if 'companyname' in data:
-                company.companyname = data['companyname']
+            if 'companyname' in data and str(data['companyname']).strip():
+                company.companyname = str(data['companyname']).strip()
             if 'companyphonenumber' in data:
-                company.companyphonenumber = data['companyphonenumber']
+                phone_val = str(data['companyphonenumber']).strip()
+                company.companyphonenumber = phone_val if phone_val else None
+
+            uploaded_logo = request.FILES.get('companylogo') or request.FILES.get('companylogopath')
+            if uploaded_logo:
+                # Delete previous local logo file if replacing
+                if company.companylogopath:
+                    old_path = str(company.companylogopath).strip()
+                    if old_path and not old_path.startswith('http') and default_storage.exists(old_path):
+                        default_storage.delete(old_path)
+                ext = uploaded_logo.name.rsplit('.', 1)[-1].lower() if '.' in uploaded_logo.name else 'jpg'
+                filename = f"company_logos/logo_{company.companyid}_{uuid.uuid4().hex}.{ext}"
+                saved_path = default_storage.save(filename, uploaded_logo)
+                company.companylogopath = saved_path
+            elif str(data.get('remove_logo', '')).lower() == 'true':
+                if company.companylogopath:
+                    old_path = str(company.companylogopath).strip()
+                    if old_path and not old_path.startswith('http') and default_storage.exists(old_path):
+                        default_storage.delete(old_path)
+                company.companylogopath = None
+
             company.save()
-            return Response({'message': 'Company updated successfully'})
+            return Response({
+                'message': 'Company updated successfully',
+                'companyname': company.companyname,
+                'companyphonenumber': str(company.companyphonenumber) if company.companyphonenumber else '',
+                'companylogourl': build_company_logo_url(company, request),
+            })
         else:
             return Response({'error': 'No company found for this user'}, status=status.HTTP_404_NOT_FOUND)
     except Users.DoesNotExist:

@@ -21,7 +21,28 @@ class CompanyCategorySerializer(serializers.ModelSerializer):
         model = Companycategory
         fields = '__all__'
 
+from django.conf import settings
 from drf_spectacular.utils import extend_schema_serializer, OpenApiExample
+
+
+def build_company_logo_url(company, request=None):
+    """Build an absolute URL for Company.companylogopath when present."""
+    if not company:
+        return None
+    raw_path = getattr(company, 'companylogopath', None)
+    if not raw_path:
+        return None
+    path = str(raw_path).strip()
+    if not path:
+        return None
+    if path.startswith('http://') or path.startswith('https://'):
+        return path
+    clean_path = path.lstrip('/')
+    relative_url = f"{settings.MEDIA_URL}{clean_path}"
+    if request is not None:
+        return request.build_absolute_uri(relative_url)
+    return relative_url
+
 
 @extend_schema_serializer(
     examples=[
@@ -38,9 +59,14 @@ from drf_spectacular.utils import extend_schema_serializer, OpenApiExample
     ]
 )
 class CompanySerializer(serializers.ModelSerializer):
+    companylogourl = serializers.SerializerMethodField()
+
     class Meta:
         model = Company
         fields = '__all__'
+
+    def get_companylogourl(self, obj):
+        return build_company_logo_url(obj, self.context.get('request'))
 
 class ProductSerializer(serializers.ModelSerializer):
     categoryname = serializers.CharField(source='productcategoryid.productcategoryname', read_only=True)

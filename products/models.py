@@ -33,6 +33,7 @@ class Company(models.Model):
     categoryid = models.ForeignKey(Companycategory, models.DO_NOTHING, db_column='categoryid', blank=True, null=True)
     coins_balance = models.IntegerField(default=1000, db_column='coins_balance')
     premium_tokens_balance = models.IntegerField(default=500, db_column='premium_tokens_balance')
+    companylogopath = models.ImageField(upload_to='company_logos/', max_length=2000, blank=True, null=True, db_column='companylogopath')
 
     class Meta:
         managed = False
