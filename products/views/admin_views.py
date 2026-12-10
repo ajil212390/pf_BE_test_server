@@ -8,6 +8,7 @@ from django.db.models import Sum, Q
 from drf_spectacular.utils import extend_schema, OpenApiParameter, OpenApiResponse, OpenApiTypes, inline_serializer
 
 from ..models import Company, Users, Products, Customer, Supplier, CustomerBill, SupplierBill, SupplierCatalogProduct, CustomerProduct
+from ..serializers import build_product_photo_urls
 
 
 # ─── ADMIN ENDPOINTS ────────────────────────────────────────────────────────
@@ -320,6 +321,7 @@ def admin_user_products(request, user_id):
                 'productprice': '0.00',
                 'category':     sp.category.productcategoryname if sp.category else '',
                 'unit':         sp.unit.productunitname if sp.unit else '',
+                'productphotourl': build_product_photo_urls(sp.productphotopath or '', request),
                 'dateadded':    '',
                 'createdat':    cp.created_at.strftime('%Y-%m-%d %H:%M') if cp.created_at else '',
                 'addtype':      'Supplier',
