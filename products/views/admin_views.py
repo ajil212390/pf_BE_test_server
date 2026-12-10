@@ -306,8 +306,7 @@ def admin_user_products(request, user_id):
             supplier_product__is_active=True,
         ).select_related(
             'supplier_product',
-            'supplier_product__main_category',
-            'supplier_product__sub_category',
+            'supplier_product__category',
             'supplier_product__unit',
         ).order_by('-customer_product_id')
         for cp in imported_cps:
@@ -315,14 +314,11 @@ def admin_user_products(request, user_id):
             if cp.customer_product_id in seen_pids:
                 continue
             seen_pids.add(cp.customer_product_id)
-            main_name = sp.main_category.productcategoryname if sp.main_category else ''
-            sub_name = sp.sub_category.subcategoryname if sp.sub_category else ''
             result.append({
                 'productid':    cp.customer_product_id,
                 'productname':  sp.supplier_product_name,
                 'productprice': '0.00',
-                'category':     main_name,
-                'sub_category': sub_name,
+                'category':     sp.category.productcategoryname if sp.category else '',
                 'unit':         sp.unit.productunitname if sp.unit else '',
                 'dateadded':    '',
                 'createdat':    cp.created_at.strftime('%Y-%m-%d %H:%M') if cp.created_at else '',
@@ -739,8 +735,7 @@ def admin_company_products(request, company_id):
         CustomerProduct.objects
         .select_related(
             'supplier_product',
-            'supplier_product__main_category',
-            'supplier_product__sub_category',
+            'supplier_product__category',
             'supplier_product__unit',
         )
         .filter(
@@ -758,8 +753,7 @@ def admin_company_products(request, company_id):
             'productid':    cp.customer_product_id,
             'productname':  sp.supplier_product_name,
             'productprice': '0.00',
-            'category':     sp.main_category.productcategoryname if sp.main_category else '',
-            'sub_category': sp.sub_category.subcategoryname if sp.sub_category else '',
+            'category':     sp.category.productcategoryname if sp.category else '',
             'unit':         sp.unit.productunitname if sp.unit else '',
             'dateadded':    '',
             'createdat':    cp.created_at.strftime('%Y-%m-%d %H:%M') if cp.created_at else '',

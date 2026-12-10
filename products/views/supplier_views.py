@@ -492,13 +492,13 @@ def supplier_dashboard(request, supplier_user_id):
         SupplierCatalogProduct.objects.filter(
             supplier_user=supplier_user,
             is_active=True,
-        ).select_related('main_category', 'sub_category').order_by('-supplier_product_id')
+        ).select_related('category').order_by('-supplier_product_id')
     )
     product_previews = []
     for sp in master_sps:
         raw_photo = (sp.productphotopath or '').strip()
         urls = build_product_photo_urls(raw_photo, request)
-        cat_name = getattr(sp.sub_category, 'subcategoryname', '') or getattr(sp.main_category, 'productcategoryname', '') or ''
+        cat_name = getattr(sp.category, 'productcategoryname', '') or ''
         product_previews.append({
             'id': sp.supplier_product_id,
             'product_id': sp.reference_table_id or sp.supplier_product_id,

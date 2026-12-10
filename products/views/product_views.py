@@ -1,6 +1,5 @@
 import uuid
 
-from django.db.models import Q
 from django.core.files.storage import default_storage
 from rest_framework import viewsets, status
 from rest_framework.decorators import api_view
@@ -8,13 +7,12 @@ from rest_framework.permissions import BasePermission, SAFE_METHODS
 from rest_framework.response import Response
 
 from ..models import (
-    Products, Productcategory, ProductSubCategory, Productunit,
-    Users, Company, CustomerProduct, SupplierCatalogProduct,
+    Products, Productcategory, Productunit,
+    Users, Company, CustomerProduct,
 )
 from ..serializers import (
     ProductSerializer, ProductCategorySerializer,
-    ProductSubCategorySerializer, ProductUnitSerializer,
-    build_product_photo_urls,
+    ProductUnitSerializer, build_product_photo_urls,
 )
 
 
@@ -39,24 +37,14 @@ class ReadOnlyOrAdminPermission(BasePermission):
         return request.method in SAFE_METHODS or getattr(request.user, 'role', None) == 'admin'
 
 
-class SubCategoryPermission(BasePermission):
-    def has_permission(self, request, view):
-        if request.method in SAFE_METHODS:
-            return True
-        return getattr(request.user, 'role', None) in {'admin', 'supplier'}
-
-
 def _serialize_customer_product(cp, owner_user_id, comp_obj, request=None):
     sp = cp.supplier_product
     su = sp.supplier_user
-    main_cat = sp.main_category
-    sub_cat = sp.sub_category
+    cat_obj = sp.category
     unit_obj = sp.unit
     raw_photo = (sp.productphotopath or '').strip()
     photo_urls = build_product_photo_urls(raw_photo, request)
-
-    main_name = main_cat.productcategoryname if main_cat else ''
-    sub_name = sub_cat.subcategoryname if sub_cat else ''
+    cat_name = cat_obj.productcategoryname if cat_obj else ''
 
     return {
         'id': cp.customer_product_id,
@@ -78,14 +66,9 @@ def _serialize_customer_product(cp, owner_user_id, comp_obj, request=None):
         'companyname': comp_obj.companyname if comp_obj else '',
         'supplier_id': sp.supplier_user_id,
         'supplier_name': (su.suppliername or su.supplierusername or 'Supplier') if su else 'Supplier',
-        'categoryname': main_name,
-        'main_category_id': sp.main_category_id,
-        'main_category_name': main_name,
-        'sub_category_id': sp.sub_category_id,
-        'sub_category_name': sub_name,
+        'categoryname': cat_name,
         'unitname': unit_obj.productunitname if unit_obj else '',
-        'productcategoryid': sp.main_category_id,
-        'subcategoryid': sp.sub_category_id,
+        'productcategoryid': sp.category_id,
         'productunitid': sp.unit_id,
         'createdat': cp.created_at.isoformat() if cp.created_at else None,
         'addtype': 'Supplier',
@@ -105,7 +88,7 @@ class ProductViewSet(viewsets.ModelViewSet):
         queryset = super().get_queryset()
         role = getattr(self.request.user, 'role', None)
         if role == 'admin':
-            return queryset.select_related('productcategoryid', 'subcategory', 'productunitid')
+            return queryset.select_related('productcategoryid', 'productunitid')
         return queryset.none()
 
     def get_serializer_context(self):
@@ -155,8 +138,7 @@ class ProductViewSet(viewsets.ModelViewSet):
                     'customer_supplier_map',
                     'supplier_product',
                     'supplier_product__supplier_user',
-                    'supplier_product__main_category',
-                    'supplier_product__sub_category',
+                    'supplier_product__category',
                     'supplier_product__unit',
                 )
                 .order_by('-customer_product_id')
@@ -167,7 +149,6 @@ class ProductViewSet(viewsets.ModelViewSet):
             ]
             return Response(items)
 
-        # Admin without companyid: return Global Product Pool
         if role == 'admin':
             queryset = self.filter_queryset(self.get_queryset())
             serializer = self.get_serializer(queryset, many=True)
@@ -242,25 +223,9 @@ def company_remove_customer_product(request, cp_id):
 
 
 class ProductCategoryViewSet(viewsets.ModelViewSet):
-    queryset = Productcategory.objects.prefetch_related('subcategories').order_by('productcategoryid')
+    queryset = Productcategory.objects.all()
     serializer_class = ProductCategorySerializer
     permission_classes = [ReadOnlyOrAdminPermission]
-
-
-class ProductSubCategoryViewSet(viewsets.ModelViewSet):
-    queryset = ProductSubCategory.objects.select_related('main_category').order_by('subcategoryid')
-    serializer_class = ProductSubCategorySerializer
-    permission_classes = [SubCategoryPermission]
-
-    def get_queryset(self):
-        qs = super().get_queryset()
-        main_id = self.request.query_params.get('main_category_id') or self.request.query_params.get('category_id')
-        if main_id:
-            try:
-                qs = qs.filter(main_category_id=int(main_id))
-            except (TypeError, ValueError):
-                pass
-        return qs
 
 
 class ProductUnitViewSet(viewsets.ModelViewSet):

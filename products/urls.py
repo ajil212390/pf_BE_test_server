@@ -4,7 +4,7 @@ from .views.supplier_views import bill_commitments_view
 from django.urls import path, include
 from rest_framework.routers import DefaultRouter
 from .views import (
-    ProductViewSet, ProductCategoryViewSet, ProductSubCategoryViewSet, ProductUnitViewSet, company_remove_customer_product,
+    ProductViewSet, ProductCategoryViewSet, ProductUnitViewSet, company_remove_customer_product,
     CompanyViewSet, CompanyCategoryViewSet,
     register_user, login_user, update_company, update_supplier_profile, change_password,
     admin_overview, admin_companies, admin_users, admin_products,
@@ -33,7 +33,6 @@ from .views import (
 router = DefaultRouter()
 router.register(r'products', ProductViewSet)
 router.register(r'categories', ProductCategoryViewSet)
-router.register(r'subcategories', ProductSubCategoryViewSet)
 router.register(r'units', ProductUnitViewSet)
 router.register(r'companies', CompanyViewSet)
 router.register(r'companycategories', CompanyCategoryViewSet)

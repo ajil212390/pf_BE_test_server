@@ -8,21 +8,6 @@ class Productcategory(models.Model):
         managed = False
         db_table = 'productcategory'
 
-class ProductSubCategory(models.Model):
-    subcategoryid = models.AutoField(primary_key=True)
-    main_category = models.ForeignKey(
-        Productcategory,
-        on_delete=models.CASCADE,
-        db_column='main_category_id',
-        related_name='subcategories',
-    )
-    subcategoryname = models.CharField(max_length=100)
-
-    class Meta:
-        managed = True
-        db_table = 'product_subcategory'
-        unique_together = (('main_category', 'subcategoryname'),)
-
 class Productunit(models.Model):
     productunitid = models.AutoField(primary_key=True)
     productunitname = models.CharField(max_length=50)
@@ -69,7 +54,6 @@ class Products(models.Model):
     productid = models.AutoField(primary_key=True)
     productname = models.CharField(max_length=150)
     productcategoryid = models.ForeignKey(Productcategory, models.DO_NOTHING, db_column='productcategoryid', blank=True, null=True)
-    subcategory = models.ForeignKey(ProductSubCategory, models.DO_NOTHING, db_column='subcategoryid', blank=True, null=True)
     productunitid = models.ForeignKey(Productunit, models.DO_NOTHING, db_column='productunitid', blank=True, null=True)
     productprice = models.DecimalField(max_digits=18, decimal_places=2, default=0)
     productphotopath = models.ImageField(upload_to='', max_length=2000, blank=True, null=True, db_column='productphotopath')
@@ -325,17 +309,10 @@ class SupplierCatalogProduct(models.Model):
     supplier_product_name = models.CharField(max_length=150)
     reference_table_name = models.CharField(max_length=64, default='global_product')
     reference_table_id = models.IntegerField(null=True, blank=True)
-    main_category = models.ForeignKey(
+    category = models.ForeignKey(
         Productcategory,
         models.DO_NOTHING,
-        db_column='main_category_id',
-        null=True,
-        blank=True,
-    )
-    sub_category = models.ForeignKey(
-        ProductSubCategory,
-        models.DO_NOTHING,
-        db_column='sub_category_id',
+        db_column='category_id',
         null=True,
         blank=True,
     )

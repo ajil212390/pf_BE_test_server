@@ -32,7 +32,6 @@ from .company_views import (
 from .product_views import (
     ProductViewSet,
     ProductCategoryViewSet,
-    ProductSubCategoryViewSet,
     ProductUnitViewSet,
     company_remove_customer_product,
 )
@@ -126,7 +125,7 @@ __all__ = [
     # company
     'CompanyViewSet', 'CompanyCategoryViewSet',
     # product
-    'ProductViewSet', 'ProductCategoryViewSet', 'ProductSubCategoryViewSet', 'ProductUnitViewSet', 'company_remove_customer_product',
+    'ProductViewSet', 'ProductCategoryViewSet', 'ProductUnitViewSet', 'company_remove_customer_product',
     # supplier
     'search_supplier_globally', 'search_local_supplier', 'connect_supplier',
     'supplier_bills', 'supplier_dashboard', 'onboard_supplier', 'get_available_suppliers',

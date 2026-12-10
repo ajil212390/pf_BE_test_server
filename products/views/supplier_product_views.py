@@ -12,7 +12,7 @@ from rest_framework import serializers
 
 from ..models import (
     SupplierCatalogProduct, CustomerSupplierMap, CustomerProduct,
-    Supplier, Products, Company, Productcategory, ProductSubCategory,
+    Supplier, Products, Company, Productcategory,
     Productunit, Conversation, ChatMessage, Supplieruser,
     SupplierManager, SupplierExecutive, ExecutiveAllocation,
 )
@@ -20,43 +20,22 @@ from ..serializers import build_product_photo_urls, build_supplier_logo_url
 
 
 def _resolve_taxonomy_ids(data):
-    """Resolve Main Category, Sub Category, and optional Unit from request payload."""
-    main_id = data.get('main_category_id') or data.get('category_id') or data.get('productcategoryid')
-    main_name = (data.get('main_category_name') or data.get('category_name') or data.get('categoryname') or data.get('category') or '').strip()
-    sub_id = data.get('sub_category_id') or data.get('subcategory_id') or data.get('subcategoryid')
-    sub_name = (data.get('sub_category_name') or data.get('subcategory_name') or data.get('subcategoryname') or '').strip()
+    """Resolve Category and optional Unit from request payload."""
+    cat_id = data.get('category_id') or data.get('productcategoryid')
+    cat_name = (data.get('category_name') or data.get('categoryname') or data.get('category') or '').strip()
     unit_id = data.get('unit_id') or data.get('productunitid')
     unit_name = (data.get('unit_name') or data.get('unitname') or data.get('unit') or '').strip()
 
-    main_obj = None
-    if main_id:
+    cat_obj = None
+    if cat_id:
         try:
-            main_obj = Productcategory.objects.filter(productcategoryid=int(main_id)).first()
+            cat_obj = Productcategory.objects.filter(productcategoryid=int(cat_id)).first()
         except (TypeError, ValueError):
-            main_obj = None
-    if not main_obj and main_name:
-        main_obj = Productcategory.objects.filter(productcategoryname__iexact=main_name).first()
-        if not main_obj:
-            main_obj = Productcategory.objects.create(productcategoryname=main_name[:100])
-
-    sub_obj = None
-    if sub_id:
-        try:
-            sub_obj = ProductSubCategory.objects.filter(subcategoryid=int(sub_id)).first()
-            if sub_obj and not main_obj:
-                main_obj = sub_obj.main_category
-        except (TypeError, ValueError):
-            sub_obj = None
-    if not sub_obj and sub_name and main_obj:
-        sub_obj = ProductSubCategory.objects.filter(
-            main_category=main_obj,
-            subcategoryname__iexact=sub_name,
-        ).first()
-        if not sub_obj:
-            sub_obj = ProductSubCategory.objects.create(
-                main_category=main_obj,
-                subcategoryname=sub_name[:100],
-            )
+            cat_obj = None
+    if not cat_obj and cat_name:
+        cat_obj = Productcategory.objects.filter(productcategoryname__iexact=cat_name).first()
+        if not cat_obj:
+            cat_obj = Productcategory.objects.create(productcategoryname=cat_name[:100])
 
     unit_obj = None
     if unit_id:
@@ -69,7 +48,7 @@ def _resolve_taxonomy_ids(data):
         if not unit_obj:
             unit_obj = Productunit.objects.create(productunitname=unit_name[:50])
 
-    return main_obj, sub_obj, unit_obj
+    return cat_obj, unit_obj
 
 
 def _save_uploaded_product_photos(request, existing_retained=None):
@@ -90,14 +69,11 @@ def _save_uploaded_product_photos(request, existing_retained=None):
 
 
 def _serialize_supplier_catalog_product(sp, request=None):
-    main_cat = sp.main_category
-    sub_cat = sp.sub_category
+    cat_obj = sp.category
     unit_obj = sp.unit
     raw_photo = (sp.productphotopath or '').strip()
     photo_urls = build_product_photo_urls(raw_photo, request)
-
-    main_name = main_cat.productcategoryname if main_cat else ''
-    sub_name = sub_cat.subcategoryname if sub_cat else ''
+    cat_name = cat_obj.productcategoryname if cat_obj else ''
 
     return {
         'id': sp.supplier_product_id,
@@ -109,14 +85,8 @@ def _serialize_supplier_catalog_product(sp, request=None):
         'reference_table_id': sp.reference_table_id,
         'global_product_id': sp.reference_table_id if sp.reference_table_name == 'global_product' else None,
         'productid': sp.reference_table_id or sp.supplier_product_id,
-        'main_category_id': sp.main_category_id,
-        'main_category_name': main_name,
-        'sub_category_id': sp.sub_category_id,
-        'sub_category_name': sub_name,
-        'categoryid': sp.main_category_id,
-        'categoryname': main_name,
-        'subcategoryid': sp.sub_category_id,
-        'subcategoryname': sub_name,
+        'categoryid': sp.category_id,
+        'categoryname': cat_name,
         'unit_id': sp.unit_id,
         'unitid': sp.unit_id,
         'unitname': unit_obj.productunitname if unit_obj else '',
@@ -234,7 +204,6 @@ def _ensure_accepted_map_and_local_supplier(company, su):
             'supplier_price': serializers.FloatField(allow_null=True),
             'is_active': serializers.BooleanField(),
             'category_name': serializers.CharField(required=False),
-            'sub_category_name': serializers.CharField(required=False),
             'unit': serializers.CharField(required=False),
         },
         many=True
@@ -325,7 +294,6 @@ def get_supplier_products(request, supplier_id):
         _, matched = _resolve_supplier_user_and_local_suppliers(company_id, supp_user.supplieruserid)
         local_supplier = matched.first()
 
-    # Check if customer (company) has imported products via CustomerSupplierMap -> CustomerProduct
     imported_cp_by_sp = {}
     if company_id:
         csm = CustomerSupplierMap.objects.filter(
@@ -340,8 +308,7 @@ def get_supplier_products(request, supplier_id):
                 supplier_product__is_active=True,
             ).select_related(
                 'supplier_product',
-                'supplier_product__main_category',
-                'supplier_product__sub_category',
+                'supplier_product__category',
                 'supplier_product__unit',
             ):
                 imported_cp_by_sp[cp.supplier_product_id] = cp
@@ -349,10 +316,9 @@ def get_supplier_products(request, supplier_id):
     catalog_qs = SupplierCatalogProduct.objects.filter(
         supplier_user=supp_user,
         is_active=True,
-    ).select_related('main_category', 'sub_category', 'unit').order_by('-supplier_product_id')
+    ).select_related('category', 'unit').order_by('-supplier_product_id')
 
     data = []
-    # If company already imported products, show imported ones first; otherwise full supplier catalog for B2B ordering
     source_sps = (
         [cp.supplier_product for cp in imported_cp_by_sp.values()]
         if imported_cp_by_sp
@@ -377,9 +343,7 @@ def get_supplier_products(request, supplier_id):
             'product_price': 0.0,
             'supplier_price': 0.0,
             'is_active': sp.is_active,
-            'category_name': ser['main_category_name'],
-            'main_category_name': ser['main_category_name'],
-            'sub_category_name': ser['sub_category_name'],
+            'category_name': ser['categoryname'],
             'unit': ser['unitname'],
             'productphotourl': ser['productphotourl'],
         })
@@ -490,12 +454,12 @@ def supplier_global_products(request):
             ).values_list('reference_table_id', flat=True)
         )
 
-    qs = Products.objects.select_related('productcategoryid', 'subcategory', 'productunitid').order_by('productid')
+    qs = Products.objects.select_related('productcategoryid', 'productunitid').order_by('productid')
     if q:
         qs = qs.filter(
             Q(productname__icontains=q)
             | Q(productcategoryid__productcategoryname__icontains=q)
-            | Q(subcategory__subcategoryname__icontains=q)
+            | Q(productunitid__productunitname__icontains=q)
         )
 
     best_by_name = {}
@@ -510,8 +474,7 @@ def supplier_global_products(request):
 
     items = []
     for p in list(best_by_name.values())[:60]:
-        main_cat = getattr(p, 'productcategoryid', None)
-        sub_cat = getattr(p, 'subcategory', None)
+        cat_obj = getattr(p, 'productcategoryid', None)
         unit_obj = getattr(p, 'productunitid', None)
         photos = build_product_photo_urls(str(p.productphotopath or ''), request)
         items.append({
@@ -519,12 +482,8 @@ def supplier_global_products(request):
             'productid': p.productid,
             'global_product_name': p.productname,
             'productname': p.productname,
-            'main_category_id': p.productcategoryid_id,
-            'main_category_name': getattr(main_cat, 'productcategoryname', '') or '',
-            'sub_category_id': p.subcategory_id,
-            'sub_category_name': getattr(sub_cat, 'subcategoryname', '') or '',
             'categoryid': p.productcategoryid_id,
-            'categoryname': getattr(main_cat, 'productcategoryname', '') or '',
+            'categoryname': getattr(cat_obj, 'productcategoryname', '') or '',
             'unitid': p.productunitid_id,
             'unitname': getattr(unit_obj, 'productunitname', '') or '',
             'productphotourl': photos,
@@ -545,7 +504,7 @@ def supplier_my_products(request):
     sps = (
         SupplierCatalogProduct.objects
         .filter(supplier_user=su, is_active=True)
-        .select_related('main_category', 'sub_category', 'unit')
+        .select_related('category', 'unit')
         .order_by('-supplier_product_id')
     )
     result = [_serialize_supplier_catalog_product(sp, request) for sp in sps]
@@ -570,7 +529,7 @@ def supplier_add_my_product(request):
     data = request.data
     existing_product_id = data.get('existing_product_id') or data.get('global_product_id') or data.get('productid') or data.get('product_id')
     raw_name = (data.get('supplier_product_name') or data.get('productname') or data.get('product_name') or data.get('name') or '').strip()
-    main_obj, sub_obj, unit_obj = _resolve_taxonomy_ids(data)
+    cat_obj, unit_obj = _resolve_taxonomy_ids(data)
     has_upload_or_retained = bool(
         request.FILES.getlist('productphotopath')
         or request.FILES.getlist('photos')
@@ -581,15 +540,14 @@ def supplier_add_my_product(request):
     with transaction.atomic():
         if existing_product_id:
             try:
-                prod = Products.objects.select_related('productcategoryid', 'subcategory', 'productunitid').get(
+                prod = Products.objects.select_related('productcategoryid', 'productunitid').get(
                     productid=int(existing_product_id)
                 )
             except (Products.DoesNotExist, TypeError, ValueError):
                 return Response({'error': 'Selected global product not found.'}, status=status.HTTP_404_NOT_FOUND)
 
             eff_name = (raw_name or prod.productname)[:150]
-            eff_main = main_obj or prod.productcategoryid
-            eff_sub = sub_obj if sub_obj is not None else (prod.subcategory if (eff_main and prod.subcategory and prod.subcategory.main_category_id == eff_main.productcategoryid) else None)
+            eff_cat = cat_obj or prod.productcategoryid
             eff_unit = unit_obj or prod.productunitid
             eff_photo = _save_uploaded_product_photos(request) if has_upload_or_retained else (str(prod.productphotopath or '').strip() or None)
 
@@ -604,16 +562,14 @@ def supplier_add_my_product(request):
                     supplier_product_name=eff_name,
                     reference_table_name='global_product',
                     reference_table_id=prod.productid,
-                    main_category=eff_main,
-                    sub_category=eff_sub,
+                    category=eff_cat,
                     unit=eff_unit,
                     productphotopath=eff_photo,
                     is_active=True,
                 )
             else:
                 sp.supplier_product_name = eff_name
-                sp.main_category = eff_main
-                sp.sub_category = eff_sub
+                sp.category = eff_cat
                 sp.unit = eff_unit
                 if has_upload_or_retained:
                     sp.productphotopath = eff_photo
@@ -624,13 +580,11 @@ def supplier_add_my_product(request):
                 return Response({'error': 'Product name is required.'}, status=status.HTTP_400_BAD_REQUEST)
 
             uploaded_photo = _save_uploaded_product_photos(request) if has_upload_or_retained else ''
-            # Reuse existing Global Pool entry if identical name already exists
             prod = Products.objects.filter(productname__iexact=raw_name).first()
             if prod is None:
                 prod = Products.objects.create(
                     productname=raw_name[:150],
-                    productcategoryid=main_obj,
-                    subcategory=sub_obj,
+                    productcategoryid=cat_obj,
                     productunitid=unit_obj,
                     productprice=0,
                     productphotopath=uploaded_photo or None,
@@ -641,8 +595,7 @@ def supplier_add_my_product(request):
                 prod.save(update_fields=['productphotopath'])
 
             eff_photo = uploaded_photo or (str(prod.productphotopath or '').strip() or None)
-            eff_main = main_obj or prod.productcategoryid
-            eff_sub = sub_obj or prod.subcategory
+            eff_cat = cat_obj or prod.productcategoryid
             eff_unit = unit_obj or prod.productunitid
 
             sp = SupplierCatalogProduct.objects.filter(
@@ -656,16 +609,14 @@ def supplier_add_my_product(request):
                     supplier_product_name=raw_name[:150],
                     reference_table_name='global_product',
                     reference_table_id=prod.productid,
-                    main_category=eff_main,
-                    sub_category=eff_sub,
+                    category=eff_cat,
                     unit=eff_unit,
                     productphotopath=eff_photo,
                     is_active=True,
                 )
             else:
                 sp.supplier_product_name = raw_name[:150]
-                sp.main_category = eff_main
-                sp.sub_category = eff_sub
+                sp.category = eff_cat
                 sp.unit = eff_unit
                 if uploaded_photo:
                     sp.productphotopath = uploaded_photo
@@ -704,13 +655,9 @@ def supplier_update_delete_my_product(request, sp_id):
     if new_name:
         sp.supplier_product_name = new_name[:150]
 
-    main_obj, sub_obj, unit_obj = _resolve_taxonomy_ids(data)
-    if main_obj:
-        sp.main_category = main_obj
-        if sub_obj is None and sp.sub_category and sp.sub_category.main_category_id != main_obj.productcategoryid:
-            sp.sub_category = None
-    if sub_obj is not None:
-        sp.sub_category = sub_obj
+    cat_obj, unit_obj = _resolve_taxonomy_ids(data)
+    if cat_obj:
+        sp.category = cat_obj
     if unit_obj is not None:
         sp.unit = unit_obj
 
@@ -763,7 +710,7 @@ def get_supplier_catalog_for_import(request, supplier_id):
     master_qs = (
         SupplierCatalogProduct.objects
         .filter(supplier_user=su, is_active=True)
-        .select_related('main_category', 'sub_category', 'unit')
+        .select_related('category', 'unit')
         .order_by('-supplier_product_id')
         if su
         else SupplierCatalogProduct.objects.none()
@@ -829,7 +776,6 @@ def import_supplier_products(request, supplier_id):
     with transaction.atomic():
         csm, local_supplier = _ensure_accepted_map_and_local_supplier(company, su)
 
-        # Deactivate previously imported products for this customer-supplier map, then activate checked ones
         CustomerProduct.objects.filter(customer_supplier_map=csm).update(is_active=False)
 
         valid_sps = SupplierCatalogProduct.objects.filter(

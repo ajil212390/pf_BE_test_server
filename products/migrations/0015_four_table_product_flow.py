@@ -10,24 +10,6 @@ class Migration(migrations.Migration):
 
     operations = [
         migrations.CreateModel(
-            name='ProductSubCategory',
-            fields=[
-                ('subcategoryid', models.AutoField(primary_key=True, serialize=False)),
-                ('subcategoryname', models.CharField(max_length=100)),
-                ('main_category', models.ForeignKey(
-                    db_column='main_category_id',
-                    on_delete=django.db.models.deletion.CASCADE,
-                    related_name='subcategories',
-                    to='products.productcategory',
-                )),
-            ],
-            options={
-                'db_table': 'product_subcategory',
-                'managed': True,
-                'unique_together': {('main_category', 'subcategoryname')},
-            },
-        ),
-        migrations.CreateModel(
             name='SupplierCatalogProduct',
             fields=[
                 ('supplier_product_id', models.AutoField(primary_key=True, serialize=False)),
@@ -38,19 +20,12 @@ class Migration(migrations.Migration):
                 ('is_active', models.BooleanField(default=True)),
                 ('created_at', models.DateTimeField(auto_now_add=True)),
                 ('updated_at', models.DateTimeField(auto_now=True)),
-                ('main_category', models.ForeignKey(
+                ('category', models.ForeignKey(
                     blank=True,
-                    db_column='main_category_id',
+                    db_column='category_id',
                     null=True,
                     on_delete=django.db.models.deletion.DO_NOTHING,
                     to='products.productcategory',
-                )),
-                ('sub_category', models.ForeignKey(
-                    blank=True,
-                    db_column='sub_category_id',
-                    null=True,
-                    on_delete=django.db.models.deletion.DO_NOTHING,
-                    to='products.productsubcategory',
                 )),
                 ('supplier_user', models.ForeignKey(
                     db_column='supplier_id',
