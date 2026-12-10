@@ -7,8 +7,7 @@ from rest_framework.response import Response
 from django.db.models import Sum, Q
 from drf_spectacular.utils import extend_schema, OpenApiParameter, OpenApiResponse, OpenApiTypes, inline_serializer
 
-from ..models import Company, Users, Products, Customer, Supplier, CustomerBill, SupplierBill, SupplierProduct
-from .supplier_product_views import _resolve_sp_fields
+from ..models import Company, Users, Products, Customer, Supplier, CustomerBill, SupplierBill, SupplierCatalogProduct, CustomerProduct
 
 
 # ─── ADMIN ENDPOINTS ────────────────────────────────────────────────────────
@@ -300,26 +299,33 @@ def admin_user_products(request, user_id):
             'userid':       p.userid.userid if p.userid else None,
         })
     if user.companyid:
-        imported_sps = SupplierProduct.objects.filter(
-            company_id=user.companyid_id,
+        imported_cps = CustomerProduct.objects.filter(
+            customer_supplier_map__customer_id=user.companyid_id,
+            customer_supplier_map__status='accepted',
             is_active=True,
+            supplier_product__is_active=True,
         ).select_related(
-            'product', 'product__productcategoryid', 'product__productunitid',
-            'custom_category', 'custom_unit',
-        ).order_by('-id')
-        for sp in imported_sps:
-            if sp.product_id in seen_pids:
+            'supplier_product',
+            'supplier_product__main_category',
+            'supplier_product__sub_category',
+            'supplier_product__unit',
+        ).order_by('-customer_product_id')
+        for cp in imported_cps:
+            sp = cp.supplier_product
+            if cp.customer_product_id in seen_pids:
                 continue
-            seen_pids.add(sp.product_id)
-            resolved = _resolve_sp_fields(sp, request)
+            seen_pids.add(cp.customer_product_id)
+            main_name = sp.main_category.productcategoryname if sp.main_category else ''
+            sub_name = sp.sub_category.subcategoryname if sp.sub_category else ''
             result.append({
-                'productid':    sp.product_id,
-                'productname':  resolved['name'],
+                'productid':    cp.customer_product_id,
+                'productname':  sp.supplier_product_name,
                 'productprice': '0.00',
-                'category':     resolved['category_name'],
-                'unit':         resolved['unit_name'],
-                'dateadded':    str(sp.product.dateadded) if sp.product.dateadded else '',
-                'createdat':    sp.created_at.strftime('%Y-%m-%d %H:%M') if sp.created_at else '',
+                'category':     main_name,
+                'sub_category': sub_name,
+                'unit':         sp.unit.productunitname if sp.unit else '',
+                'dateadded':    '',
+                'createdat':    cp.created_at.strftime('%Y-%m-%d %H:%M') if cp.created_at else '',
                 'addtype':      'Supplier',
                 'companyid':    user.companyid_id,
                 'companyname':  user.companyid.companyname if user.companyid else '',
@@ -729,23 +735,35 @@ def admin_company_products(request, company_id):
     except Company.DoesNotExist:
         return Response({'error': 'Company not found'}, status=status.HTTP_404_NOT_FOUND)
 
-    products = (
-        Products.objects
-        .select_related('productcategoryid', 'productunitid', 'userid')
-        .filter(companyid=company)
-        .order_by('-createdat', '-productid')
+    cps = (
+        CustomerProduct.objects
+        .select_related(
+            'supplier_product',
+            'supplier_product__main_category',
+            'supplier_product__sub_category',
+            'supplier_product__unit',
+        )
+        .filter(
+            customer_supplier_map__customer=company,
+            customer_supplier_map__status='accepted',
+            is_active=True,
+            supplier_product__is_active=True,
+        )
+        .order_by('-customer_product_id')
     )
     result = []
-    for p in products:
+    for cp in cps:
+        sp = cp.supplier_product
         result.append({
-            'productid':    p.productid,
-            'productname':  p.productname,
-            'productprice': str(p.productprice),
-            'category':     p.productcategoryid.productcategoryname if p.productcategoryid else '',
-            'unit':         p.productunitid.productunitname if p.productunitid else '',
-            'dateadded':    str(p.dateadded) if p.dateadded else '',
-            'createdat':    p.createdat.strftime('%Y-%m-%d %H:%M') if p.createdat else '',
-            'addtype':      p.addtype or 'Single',
+            'productid':    cp.customer_product_id,
+            'productname':  sp.supplier_product_name,
+            'productprice': '0.00',
+            'category':     sp.main_category.productcategoryname if sp.main_category else '',
+            'sub_category': sp.sub_category.subcategoryname if sp.sub_category else '',
+            'unit':         sp.unit.productunitname if sp.unit else '',
+            'dateadded':    '',
+            'createdat':    cp.created_at.strftime('%Y-%m-%d %H:%M') if cp.created_at else '',
+            'addtype':      'Supplier',
         })
     return Response({
         'companyname':   company.companyname,

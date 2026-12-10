@@ -10,7 +10,7 @@ from rest_framework.permissions import IsAuthenticated, AllowAny
 from drf_spectacular.utils import extend_schema, OpenApiResponse, inline_serializer
 from rest_framework import serializers
 
-from ..models import CoinTransaction, Conversation, ChatMessage, SupplierExecutive, Supplier, Company, Users, DeviceFCMToken, EndUser, SupplierOrder, SupplierOrderItem, SupplierProduct, Products, Supplieruser
+from ..models import CoinTransaction, Conversation, ChatMessage, SupplierExecutive, Supplier, Company, Users, DeviceFCMToken, EndUser, SupplierOrder, SupplierOrderItem, SupplierProduct, SupplierCatalogProduct, CustomerProduct, Products, Supplieruser
 from ..fcm_utils import notify_chat_message, notify_new_order, notify_order_status, notify_bill_sent
 from ..serializers import build_company_logo_url, build_supplier_logo_url
 
@@ -913,16 +913,31 @@ def send_order_message(request):
 
                     for item in cart_items:
                         pid = item.get('product_id')
+                        sp_id = item.get('supplier_product_id')
+                        cp_id = item.get('customer_product_id')
                         qty = int(item.get('qty', 1))
-                        product = Products.objects.filter(productid=pid).first()
-                        if not product and pid:
-                            product = Products.objects.filter(id=pid).first()
-                        if product:
-                            supp_prod = SupplierProduct.objects.filter(company=company, supplier=supplier, product=product).first()
+                        scp = None
+                        if sp_id:
+                            scp = SupplierCatalogProduct.objects.filter(supplier_product_id=sp_id).first()
+                        cp = None
+                        if cp_id:
+                            cp = CustomerProduct.objects.select_related('supplier_product').filter(customer_product_id=cp_id).first()
+                            if cp and not scp:
+                                scp = cp.supplier_product
+                        if not scp and pid:
+                            scp = SupplierCatalogProduct.objects.filter(
+                                Q(supplier_product_id=pid) | Q(reference_table_name='global_product', reference_table_id=pid)
+                            ).first()
+                        product = None
+                        ref_gid = scp.reference_table_id if (scp and scp.reference_table_name == 'global_product') else pid
+                        if ref_gid:
+                            product = Products.objects.filter(productid=ref_gid).first()
+                        if scp or product:
                             SupplierOrderItem.objects.create(
                                 order=created_supplier_order,
                                 product=product,
-                                supplier_product=supp_prod,
+                                supplier_catalog_product=scp,
+                                customer_product=cp,
                                 quantity=qty,
                                 price_at_order=0,
                             )

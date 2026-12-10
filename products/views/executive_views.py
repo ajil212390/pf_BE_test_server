@@ -7,6 +7,8 @@ from rest_framework.response import Response
 
 from ..models import (
     SupplierProduct,
+    SupplierCatalogProduct,
+    CustomerProduct,
     Company, Supplier, Supplieruser, SupplierBill,
     SupplierExecutive, SupplierManager, ExecutiveAllocation,
     SupplierOrder, SupplierOrderItem, Products, Users, ChatMessage,
@@ -397,22 +399,38 @@ def place_executive_order(request):
         for item in items:
             product_id = item.get('product_id') or item.get('productid')
             sp_id = item.get('supplier_product_id') or item.get('supplierproductid')
-            product = Products.objects.get(productid=product_id)
+            cp_id = item.get('customer_product_id') or item.get('customerproductid')
 
-            supplier_product = None
+            scp = None
             if sp_id:
-                supplier_product = SupplierProduct.objects.filter(id=sp_id).first()
-            if not supplier_product:
-                supplier_product = SupplierProduct.objects.filter(
-                    supplier=supplier,
-                    company=company,
-                    product=product
+                scp = SupplierCatalogProduct.objects.filter(supplier_product_id=sp_id).first()
+            cp = None
+            if cp_id:
+                cp = CustomerProduct.objects.select_related('supplier_product').filter(customer_product_id=cp_id).first()
+                if cp and not scp:
+                    scp = cp.supplier_product
+            if not scp and product_id:
+                scp = SupplierCatalogProduct.objects.filter(
+                    Q(supplier_product_id=product_id) | Q(reference_table_name='global_product', reference_table_id=product_id)
+                ).first()
+
+            product = None
+            ref_gid = scp.reference_table_id if (scp and scp.reference_table_name == 'global_product') else product_id
+            if ref_gid:
+                product = Products.objects.filter(productid=ref_gid).first()
+
+            if not cp and scp and company:
+                cp = CustomerProduct.objects.filter(
+                    customer_supplier_map__customer=company,
+                    supplier_product=scp,
+                    is_active=True,
                 ).first()
 
             SupplierOrderItem.objects.create(
                 order=order,
                 product=product,
-                supplier_product=supplier_product,
+                supplier_catalog_product=scp,
+                customer_product=cp,
                 quantity=item.get('quantity', 1),
                 price_at_order=item.get('price', 0)
             )
@@ -476,14 +494,17 @@ def get_supplier_manager_orders(request, manager_id):
         orders = SupplierOrder.objects.filter(executive__manager_id=manager_id).select_related('company', 'executive', 'supplier').order_by('-created_at')
         result = []
         for o in orders:
-            items = SupplierOrderItem.objects.filter(order=o).select_related('product', 'supplier_product')
+            items = SupplierOrderItem.objects.filter(order=o).select_related('product', 'supplier_product', 'supplier_catalog_product')
             item_list = []
             for item in items:
+                scp = item.supplier_catalog_product
+                pname = scp.supplier_product_name if scp else (item.product.productname if item.product else 'N/A')
                 item_list.append({
                     'item_id': item.item_id,
-                    'product_id': item.product_id,
-                    'supplier_product_id': item.supplier_product_id,
-                    'product_name': item.product.productname if item.product else 'N/A',
+                    'product_id': item.product_id or (scp.supplier_product_id if scp else None),
+                    'supplier_product_id': item.supplier_catalog_product_id or item.supplier_product_id,
+                    'customer_product_id': item.customer_product_id,
+                    'product_name': pname,
                     'quantity': item.quantity,
                     'price': float(item.price_at_order),
                 })
@@ -604,14 +625,17 @@ def get_executive_orders(request, executive_id):
         orders = SupplierOrder.objects.filter(executive_id=executive_id).select_related('company', 'supplier').order_by('-created_at')
         result = []
         for o in orders:
-            items = SupplierOrderItem.objects.filter(order=o).select_related('product', 'supplier_product')
+            items = SupplierOrderItem.objects.filter(order=o).select_related('product', 'supplier_product', 'supplier_catalog_product')
             item_list = []
             for item in items:
+                scp = item.supplier_catalog_product
+                pname = scp.supplier_product_name if scp else (item.product.productname if item.product else 'N/A')
                 item_list.append({
                     'item_id': item.item_id,
-                    'product_id': item.product_id,
-                    'supplier_product_id': item.supplier_product_id,
-                    'product_name': item.product.productname if item.product else 'N/A',
+                    'product_id': item.product_id or (scp.supplier_product_id if scp else None),
+                    'supplier_product_id': item.supplier_catalog_product_id or item.supplier_product_id,
+                    'customer_product_id': item.customer_product_id,
+                    'product_name': pname,
                     'quantity': item.quantity,
                     'price': float(item.price_at_order),
                 })

@@ -8,6 +8,21 @@ class Productcategory(models.Model):
         managed = False
         db_table = 'productcategory'
 
+class ProductSubCategory(models.Model):
+    subcategoryid = models.AutoField(primary_key=True)
+    main_category = models.ForeignKey(
+        Productcategory,
+        on_delete=models.CASCADE,
+        db_column='main_category_id',
+        related_name='subcategories',
+    )
+    subcategoryname = models.CharField(max_length=100)
+
+    class Meta:
+        managed = True
+        db_table = 'product_subcategory'
+        unique_together = (('main_category', 'subcategoryname'),)
+
 class Productunit(models.Model):
     productunitid = models.AutoField(primary_key=True)
     productunitname = models.CharField(max_length=50)
@@ -54,8 +69,9 @@ class Products(models.Model):
     productid = models.AutoField(primary_key=True)
     productname = models.CharField(max_length=150)
     productcategoryid = models.ForeignKey(Productcategory, models.DO_NOTHING, db_column='productcategoryid', blank=True, null=True)
+    subcategory = models.ForeignKey(ProductSubCategory, models.DO_NOTHING, db_column='subcategoryid', blank=True, null=True)
     productunitid = models.ForeignKey(Productunit, models.DO_NOTHING, db_column='productunitid', blank=True, null=True)
-    productprice = models.DecimalField(max_digits=18, decimal_places=2)
+    productprice = models.DecimalField(max_digits=18, decimal_places=2, default=0)
     productphotopath = models.ImageField(upload_to='', max_length=2000, blank=True, null=True, db_column='productphotopath')
     dateadded = models.DateField(blank=True, null=True)
     userid = models.ForeignKey(Users, models.DO_NOTHING, db_column='userid', blank=True, null=True)
@@ -267,10 +283,12 @@ class SupplierOrder(models.Model):
 class SupplierOrderItem(models.Model):
     item_id = models.AutoField(primary_key=True)
     order = models.ForeignKey(SupplierOrder, on_delete=models.CASCADE, related_name='items')
-    product = models.ForeignKey(Products, on_delete=models.DO_NOTHING, db_column='productid')
+    product = models.ForeignKey(Products, on_delete=models.SET_NULL, null=True, blank=True, db_column='productid')
     supplier_product = models.ForeignKey('SupplierProduct', on_delete=models.SET_NULL, null=True, blank=True, db_column='supplierproductid')
+    supplier_catalog_product = models.ForeignKey('SupplierCatalogProduct', on_delete=models.SET_NULL, null=True, blank=True, db_column='supplier_catalog_product_id')
+    customer_product = models.ForeignKey('CustomerProduct', on_delete=models.SET_NULL, null=True, blank=True, db_column='customer_product_id')
     quantity = models.IntegerField()
-    price_at_order = models.DecimalField(max_digits=18, decimal_places=2)
+    price_at_order = models.DecimalField(max_digits=18, decimal_places=2, default=0)
 
     class Meta:
         managed = True
@@ -293,6 +311,98 @@ class SupplierProduct(models.Model):
     class Meta:
         managed = True
         db_table = 'supplier_product'
+
+
+class SupplierCatalogProduct(models.Model):
+    """Table 2: Supplier's individual product table copied from Global Pool or other reference."""
+    supplier_product_id = models.AutoField(primary_key=True)
+    supplier_user = models.ForeignKey(
+        Supplieruser,
+        on_delete=models.CASCADE,
+        db_column='supplier_id',
+        related_name='supplier_catalog_products',
+    )
+    supplier_product_name = models.CharField(max_length=150)
+    reference_table_name = models.CharField(max_length=64, default='global_product')
+    reference_table_id = models.IntegerField(null=True, blank=True)
+    main_category = models.ForeignKey(
+        Productcategory,
+        models.DO_NOTHING,
+        db_column='main_category_id',
+        null=True,
+        blank=True,
+    )
+    sub_category = models.ForeignKey(
+        ProductSubCategory,
+        models.DO_NOTHING,
+        db_column='sub_category_id',
+        null=True,
+        blank=True,
+    )
+    unit = models.ForeignKey(
+        Productunit,
+        models.DO_NOTHING,
+        db_column='unit_id',
+        null=True,
+        blank=True,
+    )
+    productphotopath = models.CharField(max_length=2000, null=True, blank=True)
+    is_active = models.BooleanField(default=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        managed = True
+        db_table = 'supplier_catalog_product'
+
+
+class CustomerSupplierMap(models.Model):
+    """Table 3: Customer (Company) <-> Supplier connection map."""
+    map_id = models.AutoField(primary_key=True)
+    supplier_user = models.ForeignKey(
+        Supplieruser,
+        on_delete=models.CASCADE,
+        db_column='supplier_id',
+        related_name='customer_maps',
+    )
+    customer = models.ForeignKey(
+        Company,
+        on_delete=models.CASCADE,
+        db_column='customer_id',
+        related_name='supplier_maps',
+    )
+    status = models.CharField(max_length=20, default='accepted')
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        managed = True
+        db_table = 'customer_supplier_map'
+        unique_together = (('supplier_user', 'customer'),)
+
+
+class CustomerProduct(models.Model):
+    """Table 4: Customer (Company) catalog products imported via CustomerSupplierMap."""
+    customer_product_id = models.AutoField(primary_key=True)
+    customer_supplier_map = models.ForeignKey(
+        CustomerSupplierMap,
+        on_delete=models.CASCADE,
+        db_column='customer_supplier_map_id',
+        related_name='customer_products',
+    )
+    supplier_product = models.ForeignKey(
+        SupplierCatalogProduct,
+        on_delete=models.CASCADE,
+        db_column='supplier_product_id',
+        related_name='customer_links',
+    )
+    is_active = models.BooleanField(default=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        managed = True
+        db_table = 'customer_product'
+        unique_together = (('customer_supplier_map', 'supplier_product'),)
         
 class Commitment(models.Model):
     commitment_id = models.AutoField(primary_key=True)

@@ -1,15 +1,25 @@
 from rest_framework import serializers
-from .models import Commitment, Products, Productcategory, Productunit, Company, Companycategory
+from .models import Commitment, Products, Productcategory, ProductSubCategory, Productunit, Company, Companycategory
 from .models import EndUser  # add EndUser to the existing import line
 
 class EndUserSerializer(serializers.ModelSerializer):
     class Meta:
         model = EndUser
         fields = '__all__'
+
+class ProductSubCategorySerializer(serializers.ModelSerializer):
+    main_category_name = serializers.CharField(source='main_category.productcategoryname', read_only=True)
+
+    class Meta:
+        model = ProductSubCategory
+        fields = ['subcategoryid', 'main_category', 'main_category_name', 'subcategoryname']
+
 class ProductCategorySerializer(serializers.ModelSerializer):
+    subcategories = ProductSubCategorySerializer(many=True, read_only=True)
+
     class Meta:
         model = Productcategory
-        fields = '__all__'
+        fields = ['productcategoryid', 'productcategoryname', 'subcategories']
 
 class ProductUnitSerializer(serializers.ModelSerializer):
     class Meta:
@@ -97,6 +107,8 @@ class CompanySerializer(serializers.ModelSerializer):
 
 class ProductSerializer(serializers.ModelSerializer):
     categoryname = serializers.CharField(source='productcategoryid.productcategoryname', read_only=True)
+    main_category_name = serializers.CharField(source='productcategoryid.productcategoryname', read_only=True)
+    sub_category_name = serializers.CharField(source='subcategory.subcategoryname', read_only=True)
     unitname = serializers.CharField(source='productunitid.productunitname', read_only=True)
     companyname = serializers.CharField(source='companyid.companyname', read_only=True)
     productphotourl = serializers.SerializerMethodField()

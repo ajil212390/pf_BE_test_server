@@ -12,7 +12,8 @@ from rest_framework import serializers
 
 from ..models import (
     Commitment, Supplier, Supplieruser, SupplierBill, Company, Users,
-    SupplierOrder, SupplierExecutive, SupplierProduct, Conversation, ChatMessage,
+    SupplierOrder, SupplierExecutive, SupplierProduct, SupplierCatalogProduct,
+    CustomerSupplierMap, Conversation, ChatMessage,
 )
 from ..serializers import build_supplier_logo_url, build_product_photo_urls
 from ..fcm_utils import notify_chat_message
@@ -488,24 +489,21 @@ def supplier_dashboard(request, supplier_user_id):
     field_orders_count = SupplierOrder.objects.filter(executive__manager_id=supplier_user_id).count()
 
     master_sps = list(
-        SupplierProduct.objects.filter(
+        SupplierCatalogProduct.objects.filter(
             supplier_user=supplier_user,
-            company__isnull=True,
             is_active=True,
-        ).select_related('product', 'product__productcategoryid', 'custom_category').order_by('-id')
+        ).select_related('main_category', 'sub_category').order_by('-supplier_product_id')
     )
     product_previews = []
     for sp in master_sps:
-        raw_photo = (sp.custom_photopath or '').strip() or (
-            str(sp.product.productphotopath) if sp.product.productphotopath else ''
-        )
+        raw_photo = (sp.productphotopath or '').strip()
         urls = build_product_photo_urls(raw_photo, request)
-        cat_obj = sp.custom_category or getattr(sp.product, 'productcategoryid', None)
+        cat_name = getattr(sp.sub_category, 'subcategoryname', '') or getattr(sp.main_category, 'productcategoryname', '') or ''
         product_previews.append({
-            'id': sp.id,
-            'product_id': sp.product_id,
-            'name': (sp.custom_name or '').strip() or sp.product.productname,
-            'category': getattr(cat_obj, 'productcategoryname', '') or '',
+            'id': sp.supplier_product_id,
+            'product_id': sp.reference_table_id or sp.supplier_product_id,
+            'name': sp.supplier_product_name,
+            'category': cat_name,
             'image_url': urls[0] if urls else None,
         })
     # Prioritize items with photos first for dashboard stacked thumbnails
@@ -949,27 +947,29 @@ def get_available_suppliers(request):
 
     from django.db.models import Count
     product_counts = dict(
-        SupplierProduct.objects.filter(
-            company__isnull=True,
+        SupplierCatalogProduct.objects.filter(
             is_active=True,
-            supplier_user_id__isnull=False,
-        ).values('supplier_user_id').annotate(cnt=Count('product_id', distinct=True)).values_list('supplier_user_id', 'cnt')
+        ).values('supplier_user_id').annotate(cnt=Count('supplier_product_id')).values_list('supplier_user_id', 'cnt')
     )
 
+    map_status_by_su = {}
     conv_by_su = {}
     if company:
+        for m in CustomerSupplierMap.objects.filter(customer=company):
+            map_status_by_su[m.supplier_user_id] = m.status
         for conv in Conversation.objects.filter(company=company, conversation_type='supplier', supplier_user_id__isnull=False):
             conv_by_su[conv.supplier_user_id] = conv
 
     result = []
     for su in all_suppliers:
-        is_conn = False
-        if su.supplieruserphone and su.supplieruserphone in connected_phones:
-            is_conn = True
-        elif su.supplierusergstnumber and su.supplierusergstnumber in connected_gsts:
-            is_conn = True
-        elif su.supplierid_id and su.supplierid_id in connected_ids:
-            is_conn = True
+        is_conn = map_status_by_su.get(su.supplieruserid) == 'accepted'
+        if not is_conn:
+            if su.supplieruserphone and su.supplieruserphone in connected_phones:
+                is_conn = True
+            elif su.supplierusergstnumber and su.supplierusergstnumber in connected_gsts:
+                is_conn = True
+            elif su.supplierid_id and su.supplierid_id in connected_ids:
+                is_conn = True
 
         conv = conv_by_su.get(su.supplieruserid)
         conn_status = conv.connection_status if conv else ('accepted' if is_conn else 'none')
@@ -1145,6 +1145,20 @@ def respond_supplier_connection_request(request, conversation_id):
             if not su.supplierid_id:
                 su.supplierid = local_supplier
                 su.save(update_fields=['supplierid'])
+
+            csm, created_csm = CustomerSupplierMap.objects.get_or_create(
+                supplier_user=su,
+                customer=company,
+                defaults={'status': 'accepted'},
+            )
+            if not created_csm and csm.status != 'accepted':
+                csm.status = 'accepted'
+                csm.save(update_fields=['status', 'updated_at'])
+        elif action == 'decline' and su and company:
+            CustomerSupplierMap.objects.filter(
+                supplier_user=su,
+                customer=company,
+            ).update(status='declined')
 
         conv.connection_status = new_status
         ChatMessage.objects.filter(
