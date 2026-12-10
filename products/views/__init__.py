@@ -8,6 +8,8 @@ from .auth_views import (
     register_user,
     login_user,
     update_company,
+    company_images_view,
+    company_image_detail_view,
     update_supplier_profile,
     change_password,
 )
@@ -118,7 +120,7 @@ from .manager_views import (
 __all__ = [
     # auth
     'register_enduser', 'login_enduser', 'login_supplier',
-    'register_user', 'login_user', 'update_company', 'update_supplier_profile', 'change_password',
+    'register_user', 'login_user', 'update_company', 'company_images_view', 'company_image_detail_view', 'update_supplier_profile', 'change_password',
     # admin
     'admin_overview', 'admin_companies', 'admin_users', 'admin_products',
     'admin_user_products', 'admin_user_customer_supplier_overview', 'admin_company_products', 'admin_suppliers', 'get_enduser_store_bills_summary',

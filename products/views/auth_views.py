@@ -8,8 +8,8 @@ from rest_framework.response import Response
 from drf_spectacular.utils import extend_schema, OpenApiResponse, inline_serializer
 from rest_framework import serializers
 
-from ..models import Company, Users, EndUser, Supplieruser, Supplier, CoinTransaction
-from ..serializers import build_company_logo_url, build_supplier_logo_url
+from ..models import Company, CompanyImage, Users, EndUser, Supplieruser, Supplier, CoinTransaction
+from ..serializers import build_company_logo_url, build_company_images, build_supplier_logo_url
 from ..password_utils import hash_password, verify_and_upgrade_password
 from ..api_auth import issue_access_token
 from ..api_auth import RoleTokenAuthentication
@@ -253,6 +253,8 @@ def login_user(request):
                 'companyname': company.companyname if company else '',
                 'companyphonenumber': str(company.companyphonenumber) if company and company.companyphonenumber else '',
                 'companylogourl': build_company_logo_url(company, request),
+                'companyimages': build_company_images(company, request),
+                'companyphotourls': [img['url'] for img in build_company_images(company, request)],
             }, status=status.HTTP_200_OK)
         else:
             return Response({'error': 'Incorrect password.'}, status=status.HTTP_401_UNAUTHORIZED)
@@ -292,6 +294,17 @@ def _apply_logo_update(instance, field_name, uploaded_logo, remove_logo, folder,
         setattr(instance, field_name, None)
 
 
+def _save_company_gallery_files(company, uploaded_files):
+    """Persist one or more uploaded images into CompanyImage for the company."""
+    for img_file in uploaded_files:
+        if not img_file:
+            continue
+        ext = img_file.name.rsplit('.', 1)[-1].lower() if '.' in img_file.name else 'jpg'
+        filename = f"company_gallery/company_{company.companyid}_{uuid.uuid4().hex}.{ext}"
+        saved_path = default_storage.save(filename, img_file)
+        CompanyImage.objects.create(company=company, imagepath=saved_path)
+
+
 @api_view(['POST'])
 @authentication_classes([RoleTokenAuthentication])
 @permission_classes([IsAuthenticated])
@@ -320,12 +333,19 @@ def update_company(request):
             remove_logo = str(data.get('remove_logo', '')).lower() == 'true'
             _apply_logo_update(company, 'companylogopath', uploaded_logo, remove_logo, 'company_logos', company.companyid)
 
+            gallery_files = request.FILES.getlist('companyphotos') or request.FILES.getlist('images')
+            if gallery_files:
+                _save_company_gallery_files(company, gallery_files)
+
             company.save()
+            gallery_items = build_company_images(company, request)
             return Response({
                 'message': 'Company updated successfully',
                 'companyname': company.companyname,
                 'companyphonenumber': str(company.companyphonenumber) if company.companyphonenumber else '',
                 'companylogourl': build_company_logo_url(company, request),
+                'companyimages': gallery_items,
+                'companyphotourls': [item['url'] for item in gallery_items],
             })
         else:
             return Response({'error': 'No company found for this user'}, status=status.HTTP_404_NOT_FOUND)
@@ -333,6 +353,85 @@ def update_company(request):
         return Response({'error': 'User not found'}, status=status.HTTP_404_NOT_FOUND)
     except Exception as e:
         return Response({'error': str(e)}, status=status.HTTP_400_BAD_REQUEST)
+
+
+@api_view(['GET', 'POST'])
+@authentication_classes([RoleTokenAuthentication])
+@permission_classes([IsAuthenticated])
+@parser_classes([MultiPartParser, FormParser, JSONParser])
+def company_images_view(request):
+    """List or upload multiple gallery photos for a company."""
+    if request.method == 'GET':
+        comp_id = request.query_params.get('company_id') or request.query_params.get('companyid')
+        if not comp_id and getattr(request.user, 'role', None) == 'company':
+            comp_id = getattr(request.user, 'company_id', None)
+        if not comp_id:
+            return Response({'error': 'company_id is required.'}, status=status.HTTP_400_BAD_REQUEST)
+        company = Company.objects.filter(companyid=comp_id).first()
+        if not company:
+            return Response({'error': 'Company not found.'}, status=status.HTTP_404_NOT_FOUND)
+        gallery_items = build_company_images(company, request)
+        return Response({
+            'companyid': company.companyid,
+            'images': gallery_items,
+            'companyphotourls': [item['url'] for item in gallery_items],
+        }, status=status.HTTP_200_OK)
+
+    if getattr(request.user, 'role', None) != 'company':
+        return Response({'error': 'Only a company account can upload company photos.'}, status=status.HTTP_403_FORBIDDEN)
+
+    company = Company.objects.filter(companyid=getattr(request.user, 'company_id', None)).first()
+    if not company:
+        return Response({'error': 'Company not found.'}, status=status.HTTP_404_NOT_FOUND)
+
+    uploaded_files = (
+        request.FILES.getlist('images')
+        or request.FILES.getlist('companyphotos')
+        or request.FILES.getlist('image')
+    )
+    if not uploaded_files:
+        return Response({'error': 'Select at least one image to upload.'}, status=status.HTTP_400_BAD_REQUEST)
+
+    try:
+        _save_company_gallery_files(company, uploaded_files)
+    except Exception as e:
+        return Response({'error': f'Failed to save company photos: {e}'}, status=status.HTTP_400_BAD_REQUEST)
+
+    gallery_items = build_company_images(company, request)
+    return Response({
+        'message': 'Photos uploaded successfully.',
+        'images': gallery_items,
+        'companyphotourls': [item['url'] for item in gallery_items],
+    }, status=status.HTTP_201_CREATED)
+
+
+@api_view(['DELETE'])
+@authentication_classes([RoleTokenAuthentication])
+@permission_classes([IsAuthenticated])
+def company_image_detail_view(request, image_id):
+    """Delete a specific company gallery photo owned by the authenticated company."""
+    if getattr(request.user, 'role', None) != 'company':
+        return Response({'error': 'Not authorized.'}, status=status.HTTP_403_FORBIDDEN)
+
+    img = CompanyImage.objects.filter(id=image_id).first()
+    if not img:
+        return Response({'error': 'Image not found.'}, status=status.HTTP_404_NOT_FOUND)
+
+    if img.company_id != getattr(request.user, 'company_id', None):
+        return Response({'error': 'Not authorized to delete this photo.'}, status=status.HTTP_403_FORBIDDEN)
+
+    old_path = str(img.imagepath).strip() if img.imagepath else ''
+    if old_path and not old_path.startswith('http') and default_storage.exists(old_path):
+        default_storage.delete(old_path)
+    company = img.company
+    img.delete()
+
+    gallery_items = build_company_images(company, request)
+    return Response({
+        'message': 'Photo removed.',
+        'images': gallery_items,
+        'companyphotourls': [item['url'] for item in gallery_items],
+    }, status=status.HTTP_200_OK)
 
 
 @api_view(['GET', 'POST', 'PATCH'])

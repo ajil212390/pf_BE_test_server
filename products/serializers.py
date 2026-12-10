@@ -1,5 +1,5 @@
 from rest_framework import serializers
-from .models import Commitment, Products, Productcategory, Productunit, Company, Companycategory
+from .models import Commitment, Products, Productcategory, Productunit, Company, CompanyImage, Companycategory
 from .models import EndUser  # add EndUser to the existing import line
 
 class EndUserSerializer(serializers.ModelSerializer):
@@ -47,6 +47,23 @@ def build_company_logo_url(company, request=None):
     return _build_image_field_url(company, 'companylogopath', request)
 
 
+def build_company_images(company, request=None):
+    """Return ordered list of gallery images ({id, url}) for a Company."""
+    if not company:
+        return []
+    items = []
+    try:
+        rows = CompanyImage.objects.filter(company=company).order_by('id')
+        for row in rows:
+            url = _build_image_field_url(row, 'imagepath', request)
+            if url:
+                items.append({'id': row.id, 'url': url})
+    except Exception:
+        # Resilient fallback if the table has not been migrated yet.
+        return []
+    return items
+
+
 def build_supplier_logo_url(supplier_user, request=None):
     """Build an absolute URL for Supplieruser.supplierlogopath when present."""
     return _build_image_field_url(supplier_user, 'supplierlogopath', request)
@@ -88,6 +105,8 @@ def build_product_photo_urls(raw_path, request=None):
 )
 class CompanySerializer(serializers.ModelSerializer):
     companylogourl = serializers.SerializerMethodField()
+    companyimages = serializers.SerializerMethodField()
+    companyphotourls = serializers.SerializerMethodField()
 
     class Meta:
         model = Company
@@ -95,6 +114,12 @@ class CompanySerializer(serializers.ModelSerializer):
 
     def get_companylogourl(self, obj):
         return build_company_logo_url(obj, self.context.get('request'))
+
+    def get_companyimages(self, obj):
+        return build_company_images(obj, self.context.get('request'))
+
+    def get_companyphotourls(self, obj):
+        return [item['url'] for item in build_company_images(obj, self.context.get('request'))]
 
 class ProductSerializer(serializers.ModelSerializer):
     categoryname = serializers.CharField(source='productcategoryid.productcategoryname', read_only=True)

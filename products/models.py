@@ -39,6 +39,28 @@ class Company(models.Model):
         managed = False
         db_table = 'company'
 
+
+class CompanyImage(models.Model):
+    """Gallery photos uploaded by a company for its storefront profile."""
+    id = models.AutoField(primary_key=True)
+    company = models.ForeignKey(
+        Company,
+        on_delete=models.CASCADE,
+        db_column='companyid',
+        related_name='gallery_images',
+    )
+    imagepath = models.ImageField(
+        upload_to='company_gallery/',
+        max_length=2000,
+        db_column='imagepath',
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        managed = True
+        db_table = 'company_images'
+        ordering = ['id']
+
 class Users(models.Model):
     userid = models.AutoField(primary_key=True)
     username = models.CharField(max_length=120)

@@ -6,7 +6,7 @@ from rest_framework.routers import DefaultRouter
 from .views import (
     ProductViewSet, ProductCategoryViewSet, ProductUnitViewSet, company_remove_customer_product,
     CompanyViewSet, CompanyCategoryViewSet,
-    register_user, login_user, update_company, update_supplier_profile, change_password,
+    register_user, login_user, update_company, company_images_view, company_image_detail_view, update_supplier_profile, change_password,
     admin_overview, admin_companies, admin_users, admin_products,
     admin_user_products, admin_company_products, admin_suppliers, get_enduser_store_bills_summary,
     admin_user_customer_supplier_overview,
@@ -42,6 +42,8 @@ urlpatterns = [
     path('register/', register_user),
     path('login/', login_user),
     path('update-company/', update_company),
+    path('company/images/', company_images_view),
+    path('company/images/<int:image_id>/', company_image_detail_view),
     path('update-supplier-profile/', update_supplier_profile),
     path('change-password/', change_password),
     path('admin/overview/', admin_overview),
