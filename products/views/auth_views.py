@@ -9,7 +9,7 @@ from drf_spectacular.utils import extend_schema, OpenApiResponse, inline_seriali
 from rest_framework import serializers
 
 from ..models import Company, Users, EndUser, Supplieruser, Supplier, CoinTransaction
-from ..serializers import build_company_logo_url
+from ..serializers import build_company_logo_url, build_supplier_logo_url
 from ..password_utils import hash_password, verify_and_upgrade_password
 from ..api_auth import issue_access_token
 from ..api_auth import RoleTokenAuthentication
@@ -124,6 +124,7 @@ def login_supplier(request):
                 'supplierusergstnumber': supplier_user.supplierusergstnumber or '',
                 'supplieruseraddress': supplier_user.supplieruseraddress or '',
                 'location_coordinates': getattr(supplier_user, 'location_coordinates', None),
+                'supplierlogourl': build_supplier_logo_url(supplier_user, request),
             }, status=status.HTTP_200_OK)
         return Response({'error': 'Incorrect password.'}, status=status.HTTP_401_UNAUTHORIZED)
     except Exception as e:
@@ -272,6 +273,25 @@ def login_user(request):
     ),
     responses={200: OpenApiResponse(description="Company updated successfully"), 400: OpenApiResponse(description="Bad request"), 404: OpenApiResponse(description="Not found")}
 )
+def _apply_logo_update(instance, field_name, uploaded_logo, remove_logo, folder, id_val):
+    """Replace or clear a stored logo image on a model instance cleanly."""
+    current_val = getattr(instance, field_name, None)
+    if uploaded_logo:
+        if current_val:
+            old_path = str(current_val).strip()
+            if old_path and not old_path.startswith('http') and default_storage.exists(old_path):
+                default_storage.delete(old_path)
+        ext = uploaded_logo.name.rsplit('.', 1)[-1].lower() if '.' in uploaded_logo.name else 'jpg'
+        filename = f"{folder}/logo_{id_val}_{uuid.uuid4().hex}.{ext}"
+        setattr(instance, field_name, default_storage.save(filename, uploaded_logo))
+    elif remove_logo:
+        if current_val:
+            old_path = str(current_val).strip()
+            if old_path and not old_path.startswith('http') and default_storage.exists(old_path):
+                default_storage.delete(old_path)
+        setattr(instance, field_name, None)
+
+
 @api_view(['POST'])
 @authentication_classes([RoleTokenAuthentication])
 @permission_classes([IsAuthenticated])
@@ -297,22 +317,8 @@ def update_company(request):
                 company.companyphonenumber = phone_val if phone_val else None
 
             uploaded_logo = request.FILES.get('companylogo') or request.FILES.get('companylogopath')
-            if uploaded_logo:
-                # Delete previous local logo file if replacing
-                if company.companylogopath:
-                    old_path = str(company.companylogopath).strip()
-                    if old_path and not old_path.startswith('http') and default_storage.exists(old_path):
-                        default_storage.delete(old_path)
-                ext = uploaded_logo.name.rsplit('.', 1)[-1].lower() if '.' in uploaded_logo.name else 'jpg'
-                filename = f"company_logos/logo_{company.companyid}_{uuid.uuid4().hex}.{ext}"
-                saved_path = default_storage.save(filename, uploaded_logo)
-                company.companylogopath = saved_path
-            elif str(data.get('remove_logo', '')).lower() == 'true':
-                if company.companylogopath:
-                    old_path = str(company.companylogopath).strip()
-                    if old_path and not old_path.startswith('http') and default_storage.exists(old_path):
-                        default_storage.delete(old_path)
-                company.companylogopath = None
+            remove_logo = str(data.get('remove_logo', '')).lower() == 'true'
+            _apply_logo_update(company, 'companylogopath', uploaded_logo, remove_logo, 'company_logos', company.companyid)
 
             company.save()
             return Response({
@@ -327,6 +333,68 @@ def update_company(request):
         return Response({'error': 'User not found'}, status=status.HTTP_404_NOT_FOUND)
     except Exception as e:
         return Response({'error': str(e)}, status=status.HTTP_400_BAD_REQUEST)
+
+
+@api_view(['GET', 'POST', 'PATCH'])
+@authentication_classes([RoleTokenAuthentication])
+@permission_classes([IsAuthenticated])
+@parser_classes([MultiPartParser, FormParser, JSONParser])
+def update_supplier_profile(request):
+    """Fetch or update supplier user profile details and logo."""
+    role = getattr(request.user, 'role', None)
+    data = request.data if request.method != 'GET' else request.query_params
+    su_id = data.get('supplier_user_id') or data.get('supplieruserid') or getattr(request.user, 'supplier_user_id', None)
+
+    if role == 'supplier':
+        if su_id and str(su_id) != str(request.user.supplier_user_id):
+            return Response({'error': 'Not authorized for this supplier profile.'}, status=status.HTTP_403_FORBIDDEN)
+        su_id = request.user.supplier_user_id
+    elif role != 'admin':
+        return Response({'error': 'Not authorized to manage supplier profile.'}, status=status.HTTP_403_FORBIDDEN)
+
+    su = Supplieruser.objects.filter(supplieruserid=su_id).first()
+    if not su:
+        return Response({'error': 'Supplier profile not found.'}, status=status.HTTP_404_NOT_FOUND)
+
+    if request.method == 'GET':
+        return Response({
+            'supplier_user_id': su.supplieruserid,
+            'suppliername': su.suppliername or '',
+            'supplierusername': su.supplierusername or '',
+            'supplieruserphone': su.supplieruserphone or '',
+            'supplieruseremail': su.supplieruseremail or '',
+            'supplieruseraddress': su.supplieruseraddress or '',
+            'supplierusergstnumber': su.supplierusergstnumber or '',
+            'location_coordinates': getattr(su, 'location_coordinates', None) or '',
+            'supplierlogourl': build_supplier_logo_url(su, request),
+        }, status=status.HTTP_200_OK)
+
+    if 'suppliername' in data and str(data['suppliername']).strip():
+        su.suppliername = str(data['suppliername']).strip()
+    if 'supplieruserphone' in data:
+        su.supplieruserphone = str(data['supplieruserphone']).strip()
+    if 'supplieruseremail' in data:
+        su.supplieruseremail = str(data['supplieruseremail']).strip()
+    if 'supplieruseraddress' in data:
+        su.supplieruseraddress = str(data['supplieruseraddress']).strip()
+    if 'supplierusergstnumber' in data:
+        su.supplierusergstnumber = str(data['supplierusergstnumber']).strip()
+
+    uploaded_logo = request.FILES.get('supplierlogo') or request.FILES.get('supplierlogopath')
+    remove_logo = str(data.get('remove_logo', '')).lower() == 'true'
+    _apply_logo_update(su, 'supplierlogopath', uploaded_logo, remove_logo, 'supplier_logos', su.supplieruserid)
+    su.save()
+
+    return Response({
+        'message': 'Supplier profile updated successfully',
+        'supplier_user_id': su.supplieruserid,
+        'suppliername': su.suppliername or '',
+        'supplieruserphone': su.supplieruserphone or '',
+        'supplieruseremail': su.supplieruseremail or '',
+        'supplieruseraddress': su.supplieruseraddress or '',
+        'supplierusergstnumber': su.supplierusergstnumber or '',
+        'supplierlogourl': build_supplier_logo_url(su, request),
+    }, status=status.HTTP_200_OK)
 
 
 @extend_schema(

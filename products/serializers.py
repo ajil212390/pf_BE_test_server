@@ -25,11 +25,11 @@ from django.conf import settings
 from drf_spectacular.utils import extend_schema_serializer, OpenApiExample
 
 
-def build_company_logo_url(company, request=None):
-    """Build an absolute URL for Company.companylogopath when present."""
-    if not company:
+def _build_image_field_url(obj, field_name, request=None):
+    """Build an absolute media URL for an ImageField on a model instance."""
+    if not obj:
         return None
-    raw_path = getattr(company, 'companylogopath', None)
+    raw_path = getattr(obj, field_name, None)
     if not raw_path:
         return None
     path = str(raw_path).strip()
@@ -37,11 +37,38 @@ def build_company_logo_url(company, request=None):
         return None
     if path.startswith('http://') or path.startswith('https://'):
         return path
-    clean_path = path.lstrip('/')
-    relative_url = f"{settings.MEDIA_URL}{clean_path}"
-    if request is not None:
-        return request.build_absolute_uri(relative_url)
-    return relative_url
+    relative_url = f"{settings.MEDIA_URL}{path.lstrip('/')}"
+    return request.build_absolute_uri(relative_url) if request is not None else relative_url
+
+
+def build_company_logo_url(company, request=None):
+    """Build an absolute URL for Company.companylogopath when present."""
+    return _build_image_field_url(company, 'companylogopath', request)
+
+
+def build_supplier_logo_url(supplier_user, request=None):
+    """Build an absolute URL for Supplieruser.supplierlogopath when present."""
+    return _build_image_field_url(supplier_user, 'supplierlogopath', request)
+
+
+def build_product_photo_urls(raw_path, request=None):
+    """Build resolved media URLs for a comma-separated product photo path string."""
+    if not raw_path:
+        return []
+    paths = str(raw_path).split(',')
+    urls = []
+    for path in paths:
+        path = path.strip()
+        if not path:
+            continue
+        if path.startswith('http://') or path.startswith('https://'):
+            urls.append(path)
+            continue
+        if path.startswith('products/'):
+            path = path.replace('products/', '', 1)
+        rel = f"{settings.MEDIA_URL}{path.lstrip('/')}"
+        urls.append(request.build_absolute_uri(rel) if request is not None else rel)
+    return urls
 
 
 @extend_schema_serializer(
@@ -81,18 +108,7 @@ class ProductSerializer(serializers.ModelSerializer):
 
     def get_productphotourl(self, obj):
         request = self.context.get('request')
-        if obj.productphotopath:
-            from django.conf import settings
-            paths = str(obj.productphotopath).split(',')
-            urls = []
-            for path in paths:
-                path = path.strip()
-                if not path: continue
-                if path.startswith('products/'):
-                    path = path.replace('products/', '', 1)
-                urls.append(request.build_absolute_uri(f"{settings.MEDIA_URL}{path}"))
-            return urls
-        return []
+        return build_product_photo_urls(obj.productphotopath, request)
 
 
 class CommitmentSerializer(serializers.ModelSerializer):

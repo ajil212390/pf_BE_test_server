@@ -269,6 +269,14 @@ def notify_chat_message(conversation, sender_type, text_content=None, has_audio=
         if preview.startswith('[reply:'):
             parts = preview.split('\n', 1)
             preview = parts[1].strip() if len(parts) > 1 else ''
+        if preview.startswith('[SUPPLIER_CONNECTION_REQUEST]'):
+            preview = 'Sent a supplier connection request'
+        elif preview.startswith('[SUPPLIER_ACCEPTED]'):
+            preview = 'Accepted your connection request'
+        elif preview.startswith('[SUPPLIER_DECLINED]'):
+            preview = 'Declined connection request'
+        elif preview.startswith('[SUPPLIER_DISCONNECTED]'):
+            preview = 'Supplier disconnected'
         preview = re.sub(r'\[ref:#[0-9]+\]', '', preview).strip()
 
         if has_audio:
@@ -290,6 +298,7 @@ def notify_chat_message(conversation, sender_type, text_content=None, has_audio=
             'company_id': str(conversation.company_id or ''),
             'enduser_id': str(conversation.enduser_id or '') if conversation.enduser_id else '',
             'executive_id': str(conversation.executive_id or '') if conversation.executive_id else '',
+            'supplier_user_id': str(conversation.supplier_user_id or '') if getattr(conversation, 'supplier_user_id', None) else '',
             'sender_type': str(sender_type),
             'is_voice': 'true' if has_audio else 'false',
             'is_image': 'true' if has_image else 'false',
@@ -303,6 +312,8 @@ def notify_chat_message(conversation, sender_type, text_content=None, has_audio=
             base_data.update({'sender_name': sender_name, 'title_name': sender_name})
             if (conversation.conversation_type == 'executive' or conversation.executive_id) and conversation.executive_id:
                 send_push_to_user(conversation.executive_id, 'executive', title, body, base_data)
+            elif getattr(conversation, 'supplier_user_id', None):
+                send_push_to_user(conversation.supplier_user_id, 'supplier', title, body, base_data)
             elif conversation.enduser_id:
                 send_push_to_user(conversation.enduser_id, 'enduser', title, body, base_data)
 
@@ -321,7 +332,11 @@ def notify_chat_message(conversation, sender_type, text_content=None, has_audio=
                 send_push_to_user(conversation.company_id, 'company', title, body, base_data)
 
         elif sender_type in ('supplier', 'manager'):
-            sender_name = conversation.executive.executive_name if conversation.executive else 'Supplier'
+            sender_name = (
+                conversation.supplier_user.suppliername
+                if getattr(conversation, 'supplier_user', None) and conversation.supplier_user.suppliername
+                else (conversation.executive.executive_name if conversation.executive else 'Supplier')
+            )
             title = sender_name
             base_data.update({'sender_name': sender_name, 'title_name': sender_name})
             if conversation.company_id:

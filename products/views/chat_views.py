@@ -10,9 +10,9 @@ from rest_framework.permissions import IsAuthenticated, AllowAny
 from drf_spectacular.utils import extend_schema, OpenApiResponse, inline_serializer
 from rest_framework import serializers
 
-from ..models import CoinTransaction, Conversation, ChatMessage, SupplierExecutive, Supplier, Company, Users, DeviceFCMToken, EndUser, SupplierOrder, SupplierOrderItem, SupplierProduct, Products
+from ..models import CoinTransaction, Conversation, ChatMessage, SupplierExecutive, Supplier, Company, Users, DeviceFCMToken, EndUser, SupplierOrder, SupplierOrderItem, SupplierProduct, Products, Supplieruser
 from ..fcm_utils import notify_chat_message, notify_new_order, notify_order_status, notify_bill_sent
-from ..serializers import build_company_logo_url
+from ..serializers import build_company_logo_url, build_supplier_logo_url
 
 
 
@@ -74,6 +74,8 @@ def _can_access_conversation(request, conversation):
             manager_id=request.user.manager_id,
         ).exists()
     if role == "supplier":
+        if conversation.supplier_user_id and conversation.supplier_user_id == request.user.supplier_user_id:
+            return True
         return bool(conversation.executive_id) and SupplierExecutive.objects.filter(
             executiveid=conversation.executive_id,
         ).filter(
@@ -278,9 +280,122 @@ def get_company_executive_conversations(request, company_id):
                 seen_supp_names.add(sname)
             deduped.append(item)
 
+        # Also include direct Company <-> Supplier connection/catalog conversations
+        direct_convs = Conversation.objects.filter(
+            company_id=company_id,
+            conversation_type='supplier',
+            supplier_user__isnull=False,
+        ).select_related('supplier_user').order_by('-updated_at')
+
+        for conv in direct_convs:
+            su = conv.supplier_user
+            if not su:
+                continue
+            last_message = conv.messages.order_by('-timestamp').first()
+            unread_count = conv.messages.filter(
+                is_read=False
+            ).exclude(sender_type='company').count()
+            comp_supp = None
+            if su.supplieruserphone:
+                comp_supp = Supplier.objects.filter(
+                    companyid=company_id, supplierphonenumber=su.supplieruserphone
+                ).first()
+            if not comp_supp and su.suppliername:
+                comp_supp = Supplier.objects.filter(
+                    companyid=company_id, suppliername__iexact=su.suppliername.strip()
+                ).first()
+            supp_id = comp_supp.supplierid if comp_supp else (su.supplierid_id or su.supplieruserid)
+            supp_name = (
+                (su.suppliername or '').strip()
+                or (comp_supp.suppliername if comp_supp else '')
+                or su.supplierusername
+                or 'Supplier'
+            )
+            supp_phone = str(su.supplieruserphone or (comp_supp.supplierphonenumber if comp_supp else '') or '').strip()
+            coords = getattr(su, 'location_coordinates', None) or (
+                getattr(comp_supp, 'location_coordinates', None) if comp_supp else None
+            )
+            deduped.append({
+                'conversation_id': conv.id,
+                'is_direct_supplier_conv': True,
+                'supplier_user_id': su.supplieruserid,
+                'supplier_id': supp_id,
+                'supplier_name': supp_name,
+                'company_name': supp_name,
+                'supplier_logo_url': build_supplier_logo_url(su, request),
+                'phone': supp_phone,
+                'address': su.supplieruseraddress or (comp_supp.supplieraddress if comp_supp else '') or '',
+                'gst_number': su.supplierusergstnumber or (comp_supp.suppliergst if comp_supp else '') or '',
+                'location_coordinates': coords,
+                'connection_status': conv.connection_status or 'none',
+                'is_allocated': True,
+                'updated_at': conv.updated_at,
+                'last_message': last_message.text_content if last_message else None,
+                'last_message_sender': last_message.sender_type if last_message else None,
+                'is_read': last_message.is_read if last_message else True,
+                'has_unread': unread_count > 0,
+                'unread_count': unread_count,
+                'has_audio': bool(last_message.audio_file) if last_message else False,
+                'conversation_type': 'supplier',
+            })
+
+        deduped.sort(
+            key=lambda x: (
+                1 if x.get('has_unread') else 0,
+                1 if (x.get('last_message') or x.get('has_audio')) else 0,
+                x['updated_at'],
+            ),
+            reverse=True,
+        )
+
         return Response(deduped)
     except Exception as e:
         return Response({'error': str(e)}, status=status.HTTP_400_BAD_REQUEST)
+
+
+@api_view(['GET'])
+def get_supplier_direct_conversations(request, supplier_user_id):
+    """Returns direct Company <-> Supplier connection and product chat threads for a logged-in supplier."""
+    role = getattr(request.user, 'role', None)
+    if role == 'supplier' and int(supplier_user_id) != request.user.supplier_user_id:
+        return Response({'error': 'Not authorized for this supplier.'}, status=status.HTTP_403_FORBIDDEN)
+    if role not in {'supplier', 'admin'}:
+        return Response({'error': 'Not authorized.'}, status=status.HTTP_403_FORBIDDEN)
+
+    convs = Conversation.objects.filter(
+        supplier_user_id=supplier_user_id,
+        conversation_type='supplier',
+    ).select_related('company', 'supplier_user').order_by('-updated_at')
+
+    result = []
+    for conv in convs:
+        comp = conv.company
+        if not comp:
+            continue
+        last_message = conv.messages.order_by('-timestamp').first()
+        unread_count = conv.messages.filter(is_read=False).exclude(sender_type='supplier').count()
+        pending_req = (conv.connection_status == 'pending')
+        result.append({
+            'conversation_id': conv.id,
+            'is_direct_supplier_conv': True,
+            'conversation_type': 'supplier',
+            'company_id': comp.companyid,
+            'company_name': comp.companyname or 'Company',
+            'company_logo_url': build_company_logo_url(comp, request),
+            'company_phone': str(comp.companyphonenumber or ''),
+            'company_address': comp.companyaddress or '',
+            'supplier_user_id': conv.supplier_user_id,
+            'connection_status': conv.connection_status or 'none',
+            'is_pending_request': pending_req,
+            'updated_at': conv.updated_at,
+            'last_message': last_message.text_content if last_message else None,
+            'last_message_sender': last_message.sender_type if last_message else None,
+            'is_read': last_message.is_read if last_message else True,
+            'has_unread': unread_count > 0,
+            'unread_count': unread_count,
+            'has_audio': bool(last_message.audio_file) if last_message else False,
+        })
+    return Response(result, status=status.HTTP_200_OK)
 
 
 @api_view(['GET'])
@@ -517,7 +632,16 @@ def send_message(request):
             conversation = Conversation.objects.filter(id=conversation_id).first()
 
         if not conversation:
-            if executive_id or sender_type == 'executive':
+            supplier_user_id_param = request.data.get('supplier_user_id')
+            if supplier_user_id_param or sender_type == 'supplier':
+                su_id = int(supplier_user_id_param) if supplier_user_id_param else getattr(request.user, 'supplier_user_id', None)
+                conversation, _ = Conversation.objects.get_or_create(
+                    company_id=company_id,
+                    supplier_user_id=int(su_id),
+                    conversation_type='supplier',
+                    defaults={'connection_status': 'pending'},
+                )
+            elif executive_id or sender_type == 'executive':
                 exec_id = int(executive_id) if executive_id else int(enduser_id)
                 conversation, _ = Conversation.objects.get_or_create(
                     company_id=company_id,
@@ -1062,7 +1186,7 @@ def get_conversation_details(request, conversation_id=0):
     try:
         conv = None
         if conversation_id and int(conversation_id) > 0:
-            conv = Conversation.objects.select_related('company', 'enduser', 'executive').filter(id=int(conversation_id)).first()
+            conv = Conversation.objects.select_related('company', 'enduser', 'executive', 'supplier_user').filter(id=int(conversation_id)).first()
 
         comp_id = request.GET.get('company_id')
         enduser_id = request.GET.get('enduser_id')
@@ -1131,16 +1255,45 @@ def get_conversation_details(request, conversation_id=0):
                 if not supp_id:
                     supp_id = se.supplier_user_id or (se.manager.supplier_user_id if se.manager else None)
 
+        direct_supplier_payload = {}
+        if conv and conv.supplier_user:
+            su_obj = conv.supplier_user
+            local_s = None
+            if conv.company:
+                if su_obj.supplieruserphone:
+                    local_s = Supplier.objects.filter(
+                        supplierphonenumber=su_obj.supplieruserphone, companyid=conv.company
+                    ).first()
+                if not local_s and su_obj.suppliername:
+                    local_s = Supplier.objects.filter(
+                        suppliername__iexact=su_obj.suppliername.strip(), companyid=conv.company
+                    ).first()
+            supp_id = local_s.supplierid if local_s else (su_obj.supplierid_id or su_obj.supplieruserid)
+            direct_supplier_payload = {
+                'is_direct_supplier_conv': True,
+                'supplier_user_id': su_obj.supplieruserid,
+                'supplier_name': su_obj.suppliername or su_obj.supplierusername or 'Supplier',
+                'supplier_phone': su_obj.supplieruserphone or '',
+                'supplier_email': su_obj.supplieruseremail or '',
+                'supplier_address': su_obj.supplieruseraddress or '',
+                'supplier_gst': su_obj.supplierusergstnumber or '',
+                'supplier_logo_url': build_supplier_logo_url(su_obj, request),
+                'connection_status': conv.connection_status or 'none',
+            }
+
         return Response({
             'conversation_id': conv.id if conv else int(conversation_id or 0),
+            'company_id': conv.company_id if conv else comp_id,
             'company_phone': comp_phone,
             'company_name': comp_name,
+            'company_logo_url': build_company_logo_url(conv.company, request) if conv and conv.company else None,
             'enduser_phone': enduser_phone,
             'enduser_name': enduser_name,
             'executive_phone': exec_phone,
             'executive_name': exec_name,
             'supplier_id': supp_id,
             'conversation_type': conv.conversation_type if conv else ('executive' if exec_id else 'customer'),
+            **direct_supplier_payload,
         })
     except Exception as e:
         return Response({'error': str(e)}, status=status.HTTP_400_BAD_REQUEST)

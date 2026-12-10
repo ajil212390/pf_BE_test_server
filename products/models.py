@@ -102,8 +102,6 @@ class Supplier(models.Model):
     location_coordinates = models.CharField(max_length=255, blank=True, null=True, db_column='location_coordinates')
     coins_balance = models.IntegerField(default=0, db_column='coins_balance')
     premium_tokens_balance = models.IntegerField(default=0, db_column='premium_tokens_balance')
-    coins_balance = models.IntegerField(default=0, db_column='coins_balance')
-    premium_tokens_balance = models.IntegerField(default=0, db_column='premium_tokens_balance')
 
     class Meta:
         managed = False
@@ -168,6 +166,7 @@ class Supplieruser(models.Model):
     location_coordinates = models.CharField(max_length=255, blank=True, null=True, db_column='location_coordinates')
     coins_balance = models.IntegerField(default=1000, db_column='coins_balance')
     premium_tokens_balance = models.IntegerField(default=0, db_column='premium_tokens_balance')
+    supplierlogopath = models.ImageField(upload_to='supplier_logos/', max_length=2000, blank=True, null=True, db_column='supplierlogopath')
 
     class Meta:
         managed = False
@@ -178,7 +177,9 @@ class Conversation(models.Model):
     company = models.ForeignKey(Company, models.DO_NOTHING, db_column='companyid')
     enduser = models.ForeignKey(EndUser, models.DO_NOTHING, db_column='endsuerid', null=True, blank=True)
     executive = models.ForeignKey('SupplierExecutive', models.DO_NOTHING, db_column='executiveid', null=True, blank=True)
+    supplier_user = models.ForeignKey(Supplieruser, models.DO_NOTHING, db_column='supplier_user_id', null=True, blank=True)
     conversation_type = models.CharField(max_length=20, default='customer')
+    connection_status = models.CharField(max_length=20, default='none')
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -277,17 +278,21 @@ class SupplierOrderItem(models.Model):
 
 class SupplierProduct(models.Model):
     id = models.AutoField(primary_key=True)
-    company = models.ForeignKey(Company, on_delete=models.CASCADE, db_column='companyid')
-    supplier = models.ForeignKey(Supplier, on_delete=models.CASCADE, db_column='supplierid')
+    company = models.ForeignKey(Company, on_delete=models.CASCADE, db_column='companyid', null=True, blank=True)
+    supplier = models.ForeignKey(Supplier, on_delete=models.CASCADE, db_column='supplierid', null=True, blank=True)
+    supplier_user = models.ForeignKey(Supplieruser, on_delete=models.CASCADE, db_column='supplier_user_id', null=True, blank=True, related_name='catalog_products')
     product = models.ForeignKey(Products, on_delete=models.CASCADE, db_column='productid')
     supplier_price = models.DecimalField(max_digits=18, decimal_places=2, help_text="Specific price offered by this supplier", null=True, blank=True)
+    custom_name = models.CharField(max_length=150, null=True, blank=True)
+    custom_category = models.ForeignKey(Productcategory, models.DO_NOTHING, db_column='custom_category_id', null=True, blank=True)
+    custom_unit = models.ForeignKey(Productunit, models.DO_NOTHING, db_column='custom_unit_id', null=True, blank=True)
+    custom_photopath = models.CharField(max_length=2000, null=True, blank=True)
     is_active = models.BooleanField(default=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
         managed = True
         db_table = 'supplier_product'
-        unique_together = (('supplier', 'product'),)
         
 class Commitment(models.Model):
     commitment_id = models.AutoField(primary_key=True)

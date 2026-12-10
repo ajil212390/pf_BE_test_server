@@ -274,3 +274,30 @@ class FinancialSummaryTests(SimpleTestCase):
         self.assertEqual(_commitment_coin_cost(1000, 3), 140)
         self.assertEqual(_commitment_coin_cost(1000, 4), 150)
         self.assertEqual(_commitment_coin_cost(1000, 10), 210)
+
+    def test_supplier_catalog_and_connection_endpoints_enforce_role_access(self):
+        client = APIClient()
+        enduser_token = issue_access_token('enduser', 1)
+        client.credentials(HTTP_AUTHORIZATION=f'Bearer {enduser_token}')
+        self.assertEqual(client.get('/api/supplier/my-products/').status_code, 403)
+        self.assertEqual(client.get('/api/supplier/global-products/').status_code, 403)
+        self.assertEqual(
+            client.post('/api/supplier/connection-request/', {'supplier_user_id': 1}, format='json').status_code,
+            403,
+        )
+        self.assertEqual(
+            client.post('/api/supplier/1/import-products/', {'product_ids': [1]}, format='json').status_code,
+            403,
+        )
+        self.assertEqual(
+            client.post('/api/supplier/1/disconnect/', {}, format='json').status_code,
+            403,
+        )
+
+        supplier_token = issue_access_token('supplier', 5, supplier_user_id=5)
+        client.credentials(HTTP_AUTHORIZATION=f'Bearer {supplier_token}')
+        self.assertEqual(client.get('/api/chat/conversations/supplier/9/').status_code, 403)
+        self.assertEqual(
+            client.post('/api/supplier/1/import-products/', {'product_ids': [1]}, format='json').status_code,
+            403,
+        )

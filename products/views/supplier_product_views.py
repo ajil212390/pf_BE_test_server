@@ -1,6 +1,11 @@
+import uuid
+from datetime import date
+
 from rest_framework import status
-from rest_framework.decorators import api_view
+from rest_framework.decorators import api_view, parser_classes
+from rest_framework.parsers import MultiPartParser, FormParser, JSONParser
 from rest_framework.response import Response
+from django.core.files.storage import default_storage
 from django.db import transaction
 from django.db.models import Q
 from drf_spectacular.utils import extend_schema, inline_serializer
@@ -8,8 +13,85 @@ from rest_framework import serializers
 
 from ..models import (
     SupplierProduct, Supplier, Products, Company,
+    Productcategory, Productunit, Conversation, ChatMessage,
     Supplieruser, SupplierManager, SupplierExecutive, ExecutiveAllocation,
 )
+from ..serializers import build_product_photo_urls, build_supplier_logo_url
+
+
+def _resolve_sp_fields(sp, request=None):
+    """Resolve effective product attributes combining SupplierProduct overrides with global Products."""
+    prod = sp.product
+    name = (sp.custom_name or '').strip() or prod.productname
+    cat_obj = sp.custom_category or getattr(prod, 'productcategoryid', None)
+    unit_obj = sp.custom_unit or getattr(prod, 'productunitid', None)
+    raw_photo = (sp.custom_photopath or '').strip() or (str(prod.productphotopath) if prod.productphotopath else '')
+    photo_urls = build_product_photo_urls(raw_photo, request)
+    return {
+        'name': name,
+        'category_id': cat_obj.productcategoryid if cat_obj else None,
+        'category_name': getattr(cat_obj, 'productcategoryname', '') or '',
+        'unit_id': unit_obj.productunitid if unit_obj else None,
+        'unit_name': getattr(unit_obj, 'productunitname', '') or '',
+        'photopath': raw_photo,
+        'photourl': photo_urls,
+        'is_customized': bool(
+            (sp.custom_name and sp.custom_name != prod.productname)
+            or (sp.custom_category_id and sp.custom_category_id != prod.productcategoryid_id)
+            or (sp.custom_unit_id and sp.custom_unit_id != prod.productunitid_id)
+            or (sp.custom_photopath and sp.custom_photopath != (str(prod.productphotopath or '')))
+        ),
+    }
+
+
+def _resolve_taxonomy_ids(data):
+    cat_id = data.get('category_id') or data.get('productcategoryid')
+    cat_name = (data.get('category_name') or data.get('categoryname') or data.get('category') or '').strip()
+    unit_id = data.get('unit_id') or data.get('productunitid')
+    unit_name = (data.get('unit_name') or data.get('unitname') or data.get('unit') or '').strip()
+
+    cat_obj = None
+    if cat_id:
+        try:
+            cat_obj = Productcategory.objects.filter(productcategoryid=int(cat_id)).first()
+        except (TypeError, ValueError):
+            cat_obj = None
+    if not cat_obj and cat_name:
+        cat_obj = Productcategory.objects.filter(productcategoryname__iexact=cat_name).first()
+        if not cat_obj:
+            cat_obj = Productcategory.objects.create(productcategoryname=cat_name[:100])
+
+    unit_obj = None
+    if unit_id:
+        try:
+            unit_obj = Productunit.objects.filter(productunitid=int(unit_id)).first()
+        except (TypeError, ValueError):
+            unit_obj = None
+    if not unit_obj and unit_name:
+        unit_obj = Productunit.objects.filter(productunitname__iexact=unit_name).first()
+        if not unit_obj:
+            unit_obj = Productunit.objects.create(productunitname=unit_name[:50])
+
+    return cat_obj, unit_obj
+
+
+def _save_uploaded_product_photos(request, existing_retained=None):
+    files = request.FILES.getlist('productphotopath') or request.FILES.getlist('photos') or request.FILES.getlist('image')
+    retained_raw = existing_retained if existing_retained is not None else (request.data.get('retained_images') or '')
+    saved_paths = []
+    if retained_raw:
+        for item in str(retained_raw).split(','):
+            s = item.strip()
+            if s:
+                # Strip base media prefix if client passed full URL back
+                if '/media/' in s:
+                    s = s.split('/media/', 1)[1]
+                saved_paths.append(s)
+    for f in files:
+        filename = f"scaled_{uuid.uuid4().hex}_{f.name}"
+        saved_paths.append(default_storage.save(filename, f))
+    return ','.join(saved_paths)
+
 
 def _get_product_taxonomy(product):
     category = getattr(product, 'productcategoryid', None)
@@ -243,7 +325,7 @@ def get_supplier_products(request, supplier_id):
                 continue
             seen_pids.add(pid)
 
-            cat_name, unit_name = _get_product_taxonomy(sp.product)
+            resolved = _resolve_sp_fields(sp, request)
 
             data.append({
                 'id': sp.id,
@@ -255,12 +337,13 @@ def get_supplier_products(request, supplier_id):
                 'supplierid': supplier.supplierid if supplier else sp.supplier_id,
                 'company_id': company_id or sp.company_id,
                 'companyid': company_id or sp.company_id,
-                'product_name': sp.product.productname,
-                'product_price': float(sp.product.productprice or 0),
-                'supplier_price': float(sp.supplier_price) if sp.supplier_price is not None else float(sp.product.productprice or 0),
+                'product_name': resolved['name'],
+                'product_price': 0.0,
+                'supplier_price': 0.0,
                 'is_active': sp.is_active,
-                'category_name': cat_name,
-                'unit': unit_name,
+                'category_name': resolved['category_name'],
+                'unit': resolved['unit_name'],
+                'productphotourl': resolved['photourl'],
             })
 
         # Fallback for executives/managers if no products found at all
@@ -398,3 +481,544 @@ def get_product_suppliers(request, product_id):
         return Response({'success': True, 'suppliers': suppliers_data}, status=status.HTTP_200_OK)
     except Exception as e:
         return Response({'success': False, 'error': str(e), 'suppliers': []}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+
+def _get_supplier_user_for_request(request):
+    role = getattr(request.user, 'role', None)
+    if role == 'supplier':
+        return Supplieruser.objects.filter(supplieruserid=request.user.supplier_user_id).first()
+    if role == 'admin':
+        su_id = request.GET.get('supplier_user_id') or request.data.get('supplier_user_id')
+        if su_id:
+            return Supplieruser.objects.filter(supplieruserid=su_id).first()
+    return None
+
+
+@api_view(['GET'])
+def supplier_global_products(request):
+    """Search global canonical Products pool so a supplier can adopt & customize existing items."""
+    if getattr(request.user, 'role', None) not in {'supplier', 'admin'}:
+        return Response({'error': 'Not authorized.'}, status=status.HTTP_403_FORBIDDEN)
+    su = _get_supplier_user_for_request(request)
+    q = (request.GET.get('q') or request.GET.get('search') or '').strip()
+
+    my_product_ids = set()
+    if su:
+        my_product_ids = set(
+            SupplierProduct.objects.filter(
+                supplier_user=su,
+                company__isnull=True,
+                is_active=True,
+            ).values_list('product_id', flat=True)
+        )
+
+    qs = Products.objects.select_related('productcategoryid', 'productunitid').order_by('productid')
+    if q:
+        qs = qs.filter(
+            Q(productname__icontains=q)
+            | Q(productcategoryid__productcategoryname__icontains=q)
+            | Q(productunitid__productunitname__icontains=q)
+        )
+
+    # Deduplicate canonical global entries by normalized name while preferring entries with photos
+    best_by_name = {}
+    for p in qs[:200]:
+        key = (p.productname or '').strip().lower()
+        if not key:
+            continue
+        existing = best_by_name.get(key)
+        has_img = bool(p.productphotopath)
+        if existing is None or (has_img and not bool(existing.productphotopath)):
+            best_by_name[key] = p
+
+    items = []
+    for p in list(best_by_name.values())[:60]:
+        cat_name, unit_name = _get_product_taxonomy(p)
+        photos = build_product_photo_urls(str(p.productphotopath or ''), request)
+        items.append({
+            'productid': p.productid,
+            'productname': p.productname,
+            'categoryid': p.productcategoryid_id,
+            'categoryname': cat_name,
+            'unitid': p.productunitid_id,
+            'unitname': unit_name,
+            'productphotourl': photos,
+            'already_in_my_catalog': p.productid in my_product_ids,
+        })
+    return Response({'products': items}, status=status.HTTP_200_OK)
+
+
+@api_view(['GET'])
+def supplier_my_products(request):
+    """Return the logged-in supplier's master catalog items (resolved with custom_* overrides)."""
+    if getattr(request.user, 'role', None) not in {'supplier', 'admin'}:
+        return Response({'error': 'Not authorized.'}, status=status.HTTP_403_FORBIDDEN)
+    su = _get_supplier_user_for_request(request)
+    if not su:
+        return Response({'error': 'Supplier account not found.'}, status=status.HTTP_404_NOT_FOUND)
+
+    sps = SupplierProduct.objects.filter(
+        supplier_user=su,
+        company__isnull=True,
+        is_active=True,
+    ).select_related(
+        'product', 'product__productcategoryid', 'product__productunitid',
+        'custom_category', 'custom_unit',
+    ).order_by('-id')
+
+    result = []
+    for sp in sps:
+        resolved = _resolve_sp_fields(sp, request)
+        result.append({
+            'id': sp.id,
+            'supplier_product_id': sp.id,
+            'productid': sp.product_id,
+            'productname': resolved['name'],
+            'categoryid': resolved['category_id'],
+            'categoryname': resolved['category_name'],
+            'unitid': resolved['unit_id'],
+            'unitname': resolved['unit_name'],
+            'productphotourl': resolved['photourl'],
+            'is_customized': resolved['is_customized'],
+            'created_at': sp.created_at.isoformat() if sp.created_at else None,
+        })
+    return Response({'products': result, 'total': len(result)}, status=status.HTTP_200_OK)
+
+
+@api_view(['POST'])
+@parser_classes([MultiPartParser, FormParser, JSONParser])
+def supplier_add_my_product(request):
+    """Add an existing global product (with supplier-only overrides) OR create one new global product."""
+    if getattr(request.user, 'role', None) not in {'supplier', 'admin'}:
+        return Response({'error': 'Not authorized.'}, status=status.HTTP_403_FORBIDDEN)
+    su = _get_supplier_user_for_request(request)
+    if not su:
+        return Response({'error': 'Supplier account not found.'}, status=status.HTTP_404_NOT_FOUND)
+
+    data = request.data
+    existing_product_id = data.get('existing_product_id') or data.get('productid') or data.get('product_id')
+    name = (data.get('productname') or data.get('product_name') or data.get('name') or '').strip()
+    cat_obj, unit_obj = _resolve_taxonomy_ids(data)
+    has_upload_or_retained = bool(
+        request.FILES.getlist('productphotopath')
+        or request.FILES.getlist('photos')
+        or request.FILES.getlist('image')
+        or ('retained_images' in data)
+    )
+
+    with transaction.atomic():
+        if existing_product_id:
+            try:
+                prod = Products.objects.select_related('productcategoryid', 'productunitid').get(
+                    productid=int(existing_product_id)
+                )
+            except (Products.DoesNotExist, TypeError, ValueError):
+                return Response({'error': 'Selected global product not found.'}, status=status.HTTP_404_NOT_FOUND)
+
+            sp = SupplierProduct.objects.filter(
+                supplier_user=su,
+                company__isnull=True,
+                product=prod,
+            ).first()
+            if not sp:
+                sp = SupplierProduct(
+                    supplier_user=su,
+                    company=None,
+                    supplier=su.supplierid,
+                    product=prod,
+                    is_active=True,
+                )
+            else:
+                sp.is_active = True
+
+            if name and name != prod.productname:
+                sp.custom_name = name[:150]
+            elif name == prod.productname:
+                sp.custom_name = None
+
+            if cat_obj:
+                sp.custom_category = cat_obj if cat_obj.productcategoryid != prod.productcategoryid_id else None
+            if unit_obj:
+                sp.custom_unit = unit_obj if unit_obj.productunitid != prod.productunitid_id else None
+            if has_upload_or_retained:
+                saved_photo = _save_uploaded_product_photos(request)
+                sp.custom_photopath = saved_photo or None
+            sp.save()
+        else:
+            if not name:
+                return Response({'error': 'Product name is required.'}, status=status.HTTP_400_BAD_REQUEST)
+
+            # Reuse exact canonical match in Products if identical name + category + unit already exists
+            dup_qs = Products.objects.filter(productname__iexact=name)
+            if cat_obj:
+                dup_qs = dup_qs.filter(productcategoryid=cat_obj)
+            if unit_obj:
+                dup_qs = dup_qs.filter(productunitid=unit_obj)
+            prod = dup_qs.first()
+
+            if prod is None:
+                photo_str = _save_uploaded_product_photos(request) if has_upload_or_retained else ''
+                prod = Products.objects.create(
+                    productname=name[:150],
+                    productcategoryid=cat_obj,
+                    productunitid=unit_obj,
+                    productprice=0,
+                    productphotopath=photo_str or None,
+                    dateadded=date.today(),
+                    addtype='Supplier',
+                )
+                custom_photo = None
+            else:
+                custom_photo = _save_uploaded_product_photos(request) if has_upload_or_retained else None
+
+            sp = SupplierProduct.objects.filter(
+                supplier_user=su,
+                company__isnull=True,
+                product=prod,
+            ).first()
+            if not sp:
+                sp = SupplierProduct.objects.create(
+                    supplier_user=su,
+                    company=None,
+                    supplier=su.supplierid,
+                    product=prod,
+                    custom_photopath=custom_photo or None,
+                    is_active=True,
+                )
+            else:
+                sp.is_active = True
+                if custom_photo:
+                    sp.custom_photopath = custom_photo
+                sp.save()
+
+    resolved = _resolve_sp_fields(sp, request)
+    return Response({
+        'id': sp.id,
+        'supplier_product_id': sp.id,
+        'productid': sp.product_id,
+        'productname': resolved['name'],
+        'categoryid': resolved['category_id'],
+        'categoryname': resolved['category_name'],
+        'unitid': resolved['unit_id'],
+        'unitname': resolved['unit_name'],
+        'productphotourl': resolved['photourl'],
+        'is_customized': resolved['is_customized'],
+    }, status=status.HTTP_201_CREATED)
+
+
+@api_view(['PATCH', 'POST', 'DELETE'])
+@parser_classes([MultiPartParser, FormParser, JSONParser])
+def supplier_update_delete_my_product(request, sp_id):
+    """Update supplier-only overrides or remove a product from supplier catalog."""
+    if getattr(request.user, 'role', None) not in {'supplier', 'admin'}:
+        return Response({'error': 'Not authorized.'}, status=status.HTTP_403_FORBIDDEN)
+    su = _get_supplier_user_for_request(request)
+    if not su:
+        return Response({'error': 'Supplier account not found.'}, status=status.HTTP_404_NOT_FOUND)
+
+    sp = SupplierProduct.objects.select_related('product').filter(
+        id=sp_id,
+        supplier_user=su,
+        company__isnull=True,
+    ).first()
+    if not sp:
+        return Response({'error': 'Supplier product not found.'}, status=status.HTTP_404_NOT_FOUND)
+
+    if request.method == 'DELETE':
+        sp.is_active = False
+        sp.save(update_fields=['is_active'])
+        return Response({'success': True}, status=status.HTTP_200_OK)
+
+    data = request.data
+    prod = sp.product
+    if 'productname' in data or 'product_name' in data or 'name' in data:
+        new_name = (data.get('productname') or data.get('product_name') or data.get('name') or '').strip()
+        if new_name:
+            sp.custom_name = new_name[:150] if new_name != prod.productname else None
+
+    cat_obj, unit_obj = _resolve_taxonomy_ids(data)
+    if cat_obj:
+        sp.custom_category = cat_obj if cat_obj.productcategoryid != prod.productcategoryid_id else None
+    if unit_obj:
+        sp.custom_unit = unit_obj if unit_obj.productunitid != prod.productunitid_id else None
+
+    has_photo_change = bool(
+        request.FILES.getlist('productphotopath')
+        or request.FILES.getlist('photos')
+        or request.FILES.getlist('image')
+        or ('retained_images' in data)
+    )
+    if has_photo_change:
+        sp.custom_photopath = _save_uploaded_product_photos(request) or None
+
+    sp.save()
+    resolved = _resolve_sp_fields(sp, request)
+    return Response({
+        'id': sp.id,
+        'supplier_product_id': sp.id,
+        'productid': sp.product_id,
+        'productname': resolved['name'],
+        'categoryid': resolved['category_id'],
+        'categoryname': resolved['category_name'],
+        'unitid': resolved['unit_id'],
+        'unitname': resolved['unit_name'],
+        'productphotourl': resolved['photourl'],
+        'is_customized': resolved['is_customized'],
+    }, status=status.HTTP_200_OK)
+
+
+def _resolve_supplier_user_and_local_suppliers(company_id, identifier):
+    """Resolve a Supplieruser and all matching local Supplier records in a company."""
+    su = Supplieruser.objects.filter(supplieruserid=identifier).first()
+    local_suppliers = Supplier.objects.filter(companyid_id=company_id)
+
+    matched_supplier = local_suppliers.filter(supplierid=identifier).first()
+    if not su and matched_supplier:
+        q = Q()
+        if matched_supplier.supplierphonenumber:
+            q |= Q(supplieruserphone=matched_supplier.supplierphonenumber)
+        if matched_supplier.suppliergst:
+            q |= Q(supplierusergstnumber=matched_supplier.suppliergst)
+        if matched_supplier.suppliername:
+            q |= Q(suppliername__iexact=matched_supplier.suppliername.strip())
+        if q:
+            su = Supplieruser.objects.filter(q).first()
+
+    if su:
+        q = Q(supplierid=su.supplierid_id) if su.supplierid_id else Q(pk__in=[])
+        if su.supplieruserphone:
+            q |= Q(supplierphonenumber=su.supplieruserphone)
+        if su.supplierusergstnumber:
+            q |= Q(suppliergst=su.supplierusergstnumber)
+        if su.suppliername:
+            q |= Q(suppliername__iexact=su.suppliername.strip())
+        matched_qs = local_suppliers.filter(q).distinct()
+    elif matched_supplier:
+        matched_qs = local_suppliers.filter(supplierid=matched_supplier.supplierid)
+    else:
+        matched_qs = Supplier.objects.none()
+
+    return su, matched_qs
+
+
+@api_view(['GET'])
+def get_supplier_catalog_for_import(request, supplier_id):
+    """Return a connected/accepted supplier's full catalog + already_imported state for a company."""
+    if getattr(request.user, 'role', None) not in {'company', 'admin'}:
+        return Response({'error': 'Not authorized.'}, status=status.HTTP_403_FORBIDDEN)
+
+    company_id = request.user.company_id if request.user.role == 'company' else (
+        request.GET.get('companyid') or request.GET.get('company_id')
+    )
+    try:
+        company_id = int(company_id)
+    except (TypeError, ValueError):
+        return Response({'error': 'A valid company ID is required.'}, status=status.HTTP_400_BAD_REQUEST)
+
+    su, matched_local_qs = _resolve_supplier_user_and_local_suppliers(company_id, supplier_id)
+    if not su and not matched_local_qs.exists():
+        return Response({'error': 'Supplier not found.'}, status=status.HTTP_404_NOT_FOUND)
+
+    imported_pids = set(
+        SupplierProduct.objects.filter(
+            company_id=company_id,
+            is_active=True,
+        ).filter(
+            Q(supplier__in=matched_local_qs) | (Q(supplier_user=su) if su else Q(pk__in=[]))
+        ).values_list('product_id', flat=True)
+    )
+
+    if su:
+        master_qs = SupplierProduct.objects.filter(
+            supplier_user=su,
+            company__isnull=True,
+            is_active=True,
+        ).select_related(
+            'product', 'product__productcategoryid', 'product__productunitid',
+            'custom_category', 'custom_unit',
+        ).order_by('-id')
+    else:
+        master_qs = SupplierProduct.objects.filter(
+            supplier__in=matched_local_qs,
+            is_active=True,
+        ).select_related(
+            'product', 'product__productcategoryid', 'product__productunitid',
+            'custom_category', 'custom_unit',
+        ).order_by('-id')
+
+    products_data = []
+    seen_pids = set()
+    for sp in master_qs:
+        if sp.product_id in seen_pids:
+            continue
+        seen_pids.add(sp.product_id)
+        resolved = _resolve_sp_fields(sp, request)
+        products_data.append({
+            'id': sp.id,
+            'productid': sp.product_id,
+            'productname': resolved['name'],
+            'categoryid': resolved['category_id'],
+            'categoryname': resolved['category_name'],
+            'unitid': resolved['unit_id'],
+            'unitname': resolved['unit_name'],
+            'productphotourl': resolved['photourl'],
+            'already_imported': sp.product_id in imported_pids,
+        })
+
+    first_local = matched_local_qs.first()
+    supplier_info = {
+        'supplier_user_id': su.supplieruserid if su else None,
+        'supplier_id': first_local.supplierid if first_local else (su.supplierid_id if su else None),
+        'name': (su.suppliername if su and su.suppliername else None) or (first_local.suppliername if first_local else 'Supplier'),
+        'phone': (su.supplieruserphone if su else None) or (first_local.supplierphonenumber if first_local else '') or '',
+        'email': (su.supplieruseremail if su else None) or (first_local.supplieremail if first_local else '') or '',
+        'address': (su.supplieruseraddress if su else None) or (first_local.supplieraddress if first_local else '') or '',
+        'gst_number': (su.supplierusergstnumber if su else None) or (first_local.suppliergst if first_local else '') or '',
+        'supplierlogourl': build_supplier_logo_url(su, request) if su else None,
+        'is_connected': any(s.isconnected == 1 for s in matched_local_qs),
+        'total_products': len(products_data),
+        'imported_count': len(imported_pids),
+    }
+
+    return Response({
+        'supplier': supplier_info,
+        'products': products_data,
+    }, status=status.HTTP_200_OK)
+
+
+@api_view(['POST'])
+def import_supplier_products(request, supplier_id):
+    """Import checked products from a connected supplier into `supplier_product` for this company."""
+    if getattr(request.user, 'role', None) != 'company':
+        return Response({'error': 'Only a company account can import supplier products.'}, status=status.HTTP_403_FORBIDDEN)
+
+    company = Company.objects.filter(companyid=request.user.company_id).first()
+    if not company:
+        return Response({'error': 'Company not found.'}, status=status.HTTP_404_NOT_FOUND)
+
+    su, matched_local_qs = _resolve_supplier_user_and_local_suppliers(company.companyid, supplier_id)
+    local_supplier = matched_local_qs.first()
+    if not local_supplier and su:
+        local_supplier = Supplier.objects.create(
+            suppliername=su.suppliername or su.supplierusername or 'Supplier',
+            supplierphonenumber=su.supplieruserphone,
+            supplieraddress=su.supplieruseraddress,
+            supplieremail=su.supplieruseremail,
+            suppliergst=su.supplierusergstnumber,
+            isconnected=1,
+            companyid=company,
+            location_coordinates=getattr(su, 'location_coordinates', None),
+        )
+    if not local_supplier:
+        return Response({'error': 'Supplier not connected to this company.'}, status=status.HTTP_404_NOT_FOUND)
+
+    raw_ids = request.data.get('product_ids', [])
+    product_ids = []
+    for x in raw_ids:
+        try:
+            product_ids.append(int(x))
+        except (TypeError, ValueError):
+            pass
+
+    master_by_pid = {}
+    if su:
+        for m in SupplierProduct.objects.filter(
+            supplier_user=su,
+            company__isnull=True,
+            is_active=True,
+            product_id__in=product_ids,
+        ):
+            master_by_pid[m.product_id] = m
+
+    with transaction.atomic():
+        if local_supplier.isconnected != 1:
+            local_supplier.isconnected = 1
+            local_supplier.save(update_fields=['isconnected'])
+
+        # Deactivate items previously imported from this supplier, then activate checked ones
+        base_filter = Q(company=company) & (
+            Q(supplier=local_supplier) | (Q(supplier_user=su) if su else Q(pk__in=[]))
+        )
+        SupplierProduct.objects.filter(base_filter).update(is_active=False)
+
+        imported_count = 0
+        for pid in product_ids:
+            prod = Products.objects.filter(productid=pid).first()
+            if not prod:
+                continue
+            master = master_by_pid.get(pid)
+            sp = SupplierProduct.objects.filter(
+                company=company,
+                supplier=local_supplier,
+                product=prod,
+            ).first()
+            if not sp:
+                sp = SupplierProduct(
+                    company=company,
+                    supplier=local_supplier,
+                    supplier_user=su,
+                    product=prod,
+                )
+            else:
+                sp.supplier_user = su
+            sp.is_active = True
+            if master:
+                sp.custom_name = master.custom_name
+                sp.custom_category = master.custom_category
+                sp.custom_unit = master.custom_unit
+                sp.custom_photopath = master.custom_photopath
+            sp.save()
+            imported_count += 1
+
+    return Response({
+        'success': True,
+        'imported_count': imported_count,
+        'supplier_id': local_supplier.supplierid,
+    }, status=status.HTTP_200_OK)
+
+
+@api_view(['POST'])
+def disconnect_supplier(request, supplier_id):
+    """Disconnect a supplier from the company and remove all products imported from them."""
+    if getattr(request.user, 'role', None) != 'company':
+        return Response({'error': 'Only a company account can disconnect suppliers.'}, status=status.HTTP_403_FORBIDDEN)
+
+    company = Company.objects.filter(companyid=request.user.company_id).first()
+    if not company:
+        return Response({'error': 'Company not found.'}, status=status.HTTP_404_NOT_FOUND)
+
+    su, matched_local_qs = _resolve_supplier_user_and_local_suppliers(company.companyid, supplier_id)
+    if not su and not matched_local_qs.exists():
+        return Response({'error': 'Supplier not found.'}, status=status.HTTP_404_NOT_FOUND)
+
+    with transaction.atomic():
+        sp_filter = Q(company=company) & (
+            Q(supplier__in=matched_local_qs) | (Q(supplier_user=su) if su else Q(pk__in=[]))
+        )
+        removed_count, _ = SupplierProduct.objects.filter(sp_filter).delete()
+        matched_local_qs.update(isconnected=0)
+
+        if su:
+            convs = Conversation.objects.filter(
+                company=company,
+                supplier_user=su,
+                conversation_type='supplier',
+            )
+            convs.update(connection_status='disconnected')
+            for conv in convs:
+                ChatMessage.objects.filter(
+                    conversation=conv,
+                    text_content__startswith='[SUPPLIER_CONNECTION_REQUEST]',
+                ).update(order_status='disconnected')
+                ChatMessage.objects.create(
+                    conversation=conv,
+                    sender_type='company',
+                    text_content='[SUPPLIER_DISCONNECTED] Supplier disconnected and imported products were removed.',
+                    order_status='disconnected',
+                )
+
+    return Response({
+        'success': True,
+        'removed_products_count': removed_count,
+        'message': 'Supplier disconnected and imported products removed.',
+    }, status=status.HTTP_200_OK)

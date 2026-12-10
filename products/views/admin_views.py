@@ -7,7 +7,8 @@ from rest_framework.response import Response
 from django.db.models import Sum, Q
 from drf_spectacular.utils import extend_schema, OpenApiParameter, OpenApiResponse, OpenApiTypes, inline_serializer
 
-from ..models import Company, Users, Products, Customer, Supplier, CustomerBill, SupplierBill
+from ..models import Company, Users, Products, Customer, Supplier, CustomerBill, SupplierBill, SupplierProduct
+from .supplier_product_views import _resolve_sp_fields
 
 
 # ─── ADMIN ENDPOINTS ────────────────────────────────────────────────────────
@@ -282,7 +283,9 @@ def admin_user_products(request, user_id):
             .order_by('-createdat', '-productid')
         )
     result = []
+    seen_pids = set()
     for p in products:
+        seen_pids.add(p.productid)
         result.append({
             'productid':    p.productid,
             'productname':  p.productname,
@@ -296,6 +299,32 @@ def admin_user_products(request, user_id):
             'companyname':  p.companyid.companyname if p.companyid else '',
             'userid':       p.userid.userid if p.userid else None,
         })
+    if user.companyid:
+        imported_sps = SupplierProduct.objects.filter(
+            company_id=user.companyid_id,
+            is_active=True,
+        ).select_related(
+            'product', 'product__productcategoryid', 'product__productunitid',
+            'custom_category', 'custom_unit',
+        ).order_by('-id')
+        for sp in imported_sps:
+            if sp.product_id in seen_pids:
+                continue
+            seen_pids.add(sp.product_id)
+            resolved = _resolve_sp_fields(sp, request)
+            result.append({
+                'productid':    sp.product_id,
+                'productname':  resolved['name'],
+                'productprice': '0.00',
+                'category':     resolved['category_name'],
+                'unit':         resolved['unit_name'],
+                'dateadded':    str(sp.product.dateadded) if sp.product.dateadded else '',
+                'createdat':    sp.created_at.strftime('%Y-%m-%d %H:%M') if sp.created_at else '',
+                'addtype':      'Supplier',
+                'companyid':    user.companyid_id,
+                'companyname':  user.companyid.companyname if user.companyid else '',
+                'userid':       user.userid,
+            })
     return Response({
         'username':   user.username,
         'useremail':  user.useremail or '',

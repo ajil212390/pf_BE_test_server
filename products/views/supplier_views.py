@@ -10,7 +10,12 @@ from django.db.models import Q
 from drf_spectacular.utils import extend_schema, OpenApiParameter, OpenApiResponse, OpenApiTypes, inline_serializer
 from rest_framework import serializers
 
-from ..models import Commitment, Supplier, Supplieruser, SupplierBill, Company, Users, SupplierOrder, SupplierExecutive
+from ..models import (
+    Commitment, Supplier, Supplieruser, SupplierBill, Company, Users,
+    SupplierOrder, SupplierExecutive, SupplierProduct, Conversation, ChatMessage,
+)
+from ..serializers import build_supplier_logo_url, build_product_photo_urls
+from ..fcm_utils import notify_chat_message
 from ..password_utils import hash_password
 from ..api_auth import RoleTokenAuthentication
 
@@ -482,6 +487,40 @@ def supplier_dashboard(request, supplier_user_id):
     executive_count = SupplierExecutive.objects.filter(manager_id=supplier_user_id).count()
     field_orders_count = SupplierOrder.objects.filter(executive__manager_id=supplier_user_id).count()
 
+    master_sps = list(
+        SupplierProduct.objects.filter(
+            supplier_user=supplier_user,
+            company__isnull=True,
+            is_active=True,
+        ).select_related('product', 'product__productcategoryid', 'custom_category').order_by('-id')
+    )
+    product_previews = []
+    for sp in master_sps:
+        raw_photo = (sp.custom_photopath or '').strip() or (
+            str(sp.product.productphotopath) if sp.product.productphotopath else ''
+        )
+        urls = build_product_photo_urls(raw_photo, request)
+        cat_obj = sp.custom_category or getattr(sp.product, 'productcategoryid', None)
+        product_previews.append({
+            'id': sp.id,
+            'product_id': sp.product_id,
+            'name': (sp.custom_name or '').strip() or sp.product.productname,
+            'category': getattr(cat_obj, 'productcategoryname', '') or '',
+            'image_url': urls[0] if urls else None,
+        })
+    # Prioritize items with photos first for dashboard stacked thumbnails
+    product_previews.sort(key=lambda item: 0 if item['image_url'] else 1)
+
+    direct_convs = Conversation.objects.filter(
+        supplier_user=supplier_user,
+        conversation_type='supplier',
+    )
+    pending_requests_count = direct_convs.filter(connection_status='pending').count()
+    unread_supplier_messages_count = ChatMessage.objects.filter(
+        conversation__in=direct_convs,
+        is_read=False,
+    ).exclude(sender_type='supplier').count()
+
     return Response({
         'overview': {
             'total_companies': len(companies_data),
@@ -493,7 +532,12 @@ def supplier_dashboard(request, supplier_user_id):
             'total_debit_amount': total_debit_notes_amount,
             'executive_count': executive_count,
             'field_orders_count': field_orders_count,
+            'total_products': len(master_sps),
+            'pending_connection_requests_count': pending_requests_count,
+            'unread_supplier_messages_count': unread_supplier_messages_count,
+            'supplierlogourl': build_supplier_logo_url(supplier_user, request),
         },
+        'product_previews': product_previews[:10],
         'companies': companies_data
     }, status=status.HTTP_200_OK)
 
@@ -903,6 +947,20 @@ def get_available_suppliers(request):
             Q(supplieruseraddress__icontains=q_str)
         )
 
+    from django.db.models import Count
+    product_counts = dict(
+        SupplierProduct.objects.filter(
+            company__isnull=True,
+            is_active=True,
+            supplier_user_id__isnull=False,
+        ).values('supplier_user_id').annotate(cnt=Count('product_id', distinct=True)).values_list('supplier_user_id', 'cnt')
+    )
+
+    conv_by_su = {}
+    if company:
+        for conv in Conversation.objects.filter(company=company, conversation_type='supplier', supplier_user_id__isnull=False):
+            conv_by_su[conv.supplier_user_id] = conv
+
     result = []
     for su in all_suppliers:
         is_conn = False
@@ -913,11 +971,16 @@ def get_available_suppliers(request):
         elif su.supplierid_id and su.supplierid_id in connected_ids:
             is_conn = True
 
-        if company and is_conn:
-            continue
+        conv = conv_by_su.get(su.supplieruserid)
+        conn_status = conv.connection_status if conv else ('accepted' if is_conn else 'none')
+        if is_conn and conn_status in ('none', 'disconnected'):
+            conn_status = 'accepted'
+        if not is_conn and conn_status == 'accepted':
+            conn_status = 'disconnected'
 
         result.append({
             'id': su.supplieruserid,
+            'supplier_user_id': su.supplieruserid,
             'supplier_id': su.supplierid_id,
             'name': su.suppliername or su.supplierusername or 'Supplier',
             'phone': su.supplieruserphone or '',
@@ -925,10 +988,190 @@ def get_available_suppliers(request):
             'email': su.supplieruseremail or '',
             'address': su.supplieruseraddress or '',
             'location_coordinates': getattr(su, 'location_coordinates', None),
+            'supplierlogourl': build_supplier_logo_url(su, request),
+            'products_count': product_counts.get(su.supplieruserid, 0),
             'is_connected': is_conn,
+            'connection_status': conn_status,
+            'conversation_id': conv.id if conv else None,
         })
 
     return Response(result, status=status.HTTP_200_OK)
+
+
+@api_view(['POST'])
+def send_supplier_connection_request(request):
+    """Send a connection request from a company to a registered supplier inside direct Chat."""
+    if getattr(request.user, 'role', None) != 'company':
+        return Response({'error': 'Only a company account can send supplier requests.'}, status=status.HTTP_403_FORBIDDEN)
+
+    company = Company.objects.filter(companyid=request.user.company_id).first()
+    if not company:
+        return Response({'error': 'Company not found.'}, status=status.HTTP_404_NOT_FOUND)
+
+    data = request.data
+    su_id = data.get('supplier_user_id') or data.get('supplieruserid') or data.get('supplier_id')
+    try:
+        su = Supplieruser.objects.get(supplieruserid=int(su_id))
+    except (Supplieruser.DoesNotExist, TypeError, ValueError):
+        return Response({'error': 'Supplier not found.'}, status=status.HTTP_404_NOT_FOUND)
+
+    conv, _ = Conversation.objects.get_or_create(
+        company=company,
+        supplier_user=su,
+        conversation_type='supplier',
+        defaults={'connection_status': 'pending'},
+    )
+
+    is_already_connected = False
+    local_q = Q(companyid=company, isconnected=1)
+    id_q = Q(pk__in=[])
+    if su.supplieruserphone:
+        id_q |= Q(supplierphonenumber=su.supplieruserphone)
+    if su.supplierusergstnumber:
+        id_q |= Q(suppliergst=su.supplierusergstnumber)
+    if su.supplierid_id:
+        id_q |= Q(supplierid=su.supplierid_id)
+    if id_q and Supplier.objects.filter(local_q & id_q).exists() and conv.connection_status == 'accepted':
+        is_already_connected = True
+
+    if is_already_connected:
+        return Response({
+            'success': True,
+            'conversation_id': conv.id,
+            'connection_status': 'accepted',
+            'message': 'Already connected with this supplier.',
+        }, status=status.HTTP_200_OK)
+
+    if conv.connection_status == 'pending':
+        return Response({
+            'success': True,
+            'conversation_id': conv.id,
+            'connection_status': 'pending',
+            'message': 'Connection request already pending.',
+        }, status=status.HTTP_200_OK)
+
+    conv.connection_status = 'pending'
+    conv.save(update_fields=['connection_status', 'updated_at'])
+
+    ChatMessage.objects.filter(
+        conversation=conv,
+        text_content__startswith='[SUPPLIER_CONNECTION_REQUEST]',
+        order_status='pending',
+    ).update(order_status='cancelled')
+
+    req_msg = ChatMessage.objects.create(
+        conversation=conv,
+        sender_type='company',
+        text_content=f'[SUPPLIER_CONNECTION_REQUEST]\n{company.companyname} wants to connect and import products from your catalog.',
+        order_status='pending',
+    )
+    conv.updated_at = req_msg.timestamp
+    conv.save(update_fields=['updated_at'])
+
+    notify_chat_message(
+        conversation=conv,
+        sender_type='company',
+        text_content='[SUPPLIER_CONNECTION_REQUEST]',
+    )
+
+    return Response({
+        'success': True,
+        'conversation_id': conv.id,
+        'message_id': req_msg.id,
+        'connection_status': 'pending',
+    }, status=status.HTTP_200_OK)
+
+
+@api_view(['POST'])
+def respond_supplier_connection_request(request, conversation_id):
+    """Accept or decline a company connection request inside the direct Supplier Chat."""
+    if getattr(request.user, 'role', None) not in {'supplier', 'admin'}:
+        return Response({'error': 'Only a supplier account can respond to this request.'}, status=status.HTTP_403_FORBIDDEN)
+
+    conv = Conversation.objects.select_related('company', 'supplier_user').filter(
+        id=conversation_id,
+        conversation_type='supplier',
+    ).first()
+    if not conv:
+        return Response({'error': 'Conversation not found.'}, status=status.HTTP_404_NOT_FOUND)
+
+    if request.user.role == 'supplier' and conv.supplier_user_id != request.user.supplier_user_id:
+        return Response({'error': 'Not authorized for this conversation.'}, status=status.HTTP_403_FORBIDDEN)
+
+    action = (request.data.get('action') or '').strip().lower()
+    if action not in ('accept', 'decline'):
+        return Response({'error': "action must be 'accept' or 'decline'."}, status=status.HTTP_400_BAD_REQUEST)
+
+    su = conv.supplier_user
+    company = conv.company
+    new_status = 'accepted' if action == 'accept' else 'declined'
+
+    with transaction.atomic():
+        if action == 'accept' and su and company:
+            local_supplier = None
+            if su.supplieruserphone:
+                local_supplier = Supplier.objects.filter(
+                    companyid=company, supplierphonenumber=su.supplieruserphone
+                ).first()
+            if not local_supplier and su.supplierusergstnumber:
+                local_supplier = Supplier.objects.filter(
+                    companyid=company, suppliergst=su.supplierusergstnumber
+                ).first()
+            if not local_supplier:
+                local_supplier = Supplier.objects.create(
+                    suppliername=su.suppliername or su.supplierusername or 'Supplier',
+                    supplierphonenumber=su.supplieruserphone,
+                    supplieraddress=su.supplieruseraddress,
+                    supplieremail=su.supplieruseremail,
+                    suppliergst=su.supplierusergstnumber,
+                    isconnected=1,
+                    companyid=company,
+                    location_coordinates=getattr(su, 'location_coordinates', None),
+                )
+            else:
+                local_supplier.isconnected = 1
+                local_supplier.suppliername = su.suppliername or local_supplier.suppliername
+                local_supplier.supplieraddress = su.supplieruseraddress or local_supplier.supplieraddress
+                local_supplier.supplieremail = su.supplieruseremail or local_supplier.supplieremail
+                local_supplier.suppliergst = su.supplierusergstnumber or local_supplier.suppliergst
+                local_supplier.save()
+
+            if not su.supplierid_id:
+                su.supplierid = local_supplier
+                su.save(update_fields=['supplierid'])
+
+        conv.connection_status = new_status
+        ChatMessage.objects.filter(
+            conversation=conv,
+            text_content__startswith='[SUPPLIER_CONNECTION_REQUEST]',
+        ).update(order_status=new_status)
+
+        status_text = (
+            f'[SUPPLIER_ACCEPTED]\n{su.suppliername if su and su.suppliername else "Supplier"} accepted your connection request. You can now add products from their catalog.'
+            if action == 'accept'
+            else f'[SUPPLIER_DECLINED]\n{su.suppliername if su and su.suppliername else "Supplier"} declined the connection request.'
+        )
+        reply_msg = ChatMessage.objects.create(
+            conversation=conv,
+            sender_type='supplier',
+            text_content=status_text,
+            order_status=new_status,
+        )
+        conv.updated_at = reply_msg.timestamp
+        conv.save(update_fields=['connection_status', 'updated_at'])
+
+    notify_chat_message(
+        conversation=conv,
+        sender_type='supplier',
+        text_content='[SUPPLIER_ACCEPTED]' if action == 'accept' else '[SUPPLIER_DECLINED]',
+    )
+
+    return Response({
+        'success': True,
+        'conversation_id': conv.id,
+        'connection_status': new_status,
+        'message_id': reply_msg.id,
+    }, status=status.HTTP_200_OK)
 
 
 @api_view(['GET'])

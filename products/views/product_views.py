@@ -7,8 +7,9 @@ from rest_framework import viewsets, status
 from rest_framework.permissions import BasePermission, SAFE_METHODS
 from rest_framework.response import Response
 
-from ..models import Products, Productcategory, Productunit, Users
+from ..models import Products, Productcategory, Productunit, Users, SupplierProduct, Company
 from ..serializers import ProductSerializer, ProductCategorySerializer, ProductUnitSerializer
+from .supplier_product_views import _resolve_sp_fields
 
 
 class ProductOwnerPermission(BasePermission):
@@ -73,6 +74,70 @@ class ProductViewSet(viewsets.ModelViewSet):
     def get_serializer_context(self):
         return {'request': self.request}
 
+    def list(self, request, *args, **kwargs):
+        queryset = self.filter_queryset(self.get_queryset())
+        serializer = self.get_serializer(queryset, many=True)
+        items = list(serializer.data)
+        seen_pids = {item.get('productid') for item in items if item.get('productid') is not None}
+
+        role = getattr(request.user, 'role', None)
+        company_id = None
+        if role == 'company':
+            company_id = request.user.company_id
+        elif role == 'enduser':
+            raw_cid = request.query_params.get('companyid') or request.query_params.get('company_id')
+            try:
+                company_id = int(raw_cid)
+            except (TypeError, ValueError):
+                company_id = None
+        elif role == 'admin':
+            raw_cid = request.query_params.get('companyid')
+            try:
+                company_id = int(raw_cid) if raw_cid else None
+            except (TypeError, ValueError):
+                company_id = None
+
+        if company_id:
+            comp_obj = Company.objects.filter(companyid=company_id).first()
+            comp_user = Users.objects.filter(companyid_id=company_id).order_by('userid').first()
+            owner_user_id = (
+                request.user.user_id
+                if role == 'company'
+                else (comp_user.userid if comp_user else None)
+            )
+            imported_sps = SupplierProduct.objects.filter(
+                company_id=company_id,
+                is_active=True,
+            ).select_related(
+                'product', 'product__productcategoryid', 'product__productunitid',
+                'custom_category', 'custom_unit',
+            ).order_by('-id')
+            for sp in imported_sps:
+                pid = sp.product_id
+                if pid in seen_pids:
+                    continue
+                seen_pids.add(pid)
+                resolved = _resolve_sp_fields(sp, request)
+                items.append({
+                    'productid': pid,
+                    'productname': resolved['name'],
+                    'productprice': '0.00',
+                    'productphotopath': resolved['photopath'] or None,
+                    'productphotourl': resolved['photourl'],
+                    'dateadded': str(sp.product.dateadded) if sp.product.dateadded else None,
+                    'userid': owner_user_id,
+                    'companyid': company_id,
+                    'companyname': comp_obj.companyname if comp_obj else '',
+                    'categoryname': resolved['category_name'],
+                    'unitname': resolved['unit_name'],
+                    'productcategoryid': resolved['category_id'],
+                    'productunitid': resolved['unit_id'],
+                    'createdat': sp.created_at.isoformat() if sp.created_at else None,
+                    'addtype': 'Supplier',
+                })
+
+        return Response(items)
+
     def _handle_image_uploads(self, request, existing_images_str=''):
         files = request.FILES.getlist('productphotopath')
         retained_images = request.data.get('retained_images', '')
@@ -97,6 +162,8 @@ class ProductViewSet(viewsets.ModelViewSet):
         if 'productphotopath' in request.FILES:
             data['productphotopath'] = self._handle_image_uploads(request)
         data['addtype'] = 'Single'   # mark as single add
+        if 'productprice' not in data or str(data.get('productprice', '')).strip() == '':
+            data['productprice'] = '0'
 
         if request.user.role == 'company':
             data['userid'] = request.user.user_id
