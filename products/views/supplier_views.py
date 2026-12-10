@@ -1015,7 +1015,7 @@ def send_supplier_connection_request(request):
     except (Supplieruser.DoesNotExist, TypeError, ValueError):
         return Response({'error': 'Supplier not found.'}, status=status.HTTP_404_NOT_FOUND)
 
-    conv, _ = Conversation.objects.get_or_create(
+    conv, created = Conversation.objects.get_or_create(
         company=company,
         supplier_user=su,
         conversation_type='supplier',
@@ -1042,7 +1042,13 @@ def send_supplier_connection_request(request):
             'message': 'Already connected with this supplier.',
         }, status=status.HTTP_200_OK)
 
-    if conv.connection_status == 'pending':
+    has_pending_req_msg = ChatMessage.objects.filter(
+        conversation=conv,
+        text_content__startswith='[SUPPLIER_CONNECTION_REQUEST]',
+        order_status='pending',
+    ).exists()
+
+    if not created and conv.connection_status == 'pending' and has_pending_req_msg:
         return Response({
             'success': True,
             'conversation_id': conv.id,
