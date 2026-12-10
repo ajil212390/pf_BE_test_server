@@ -68,6 +68,15 @@ def _save_uploaded_product_photos(request, existing_retained=None):
     return ','.join(saved_paths)
 
 
+def _get_product_taxonomy(product):
+    category = getattr(product, 'productcategoryid', None)
+    unit = getattr(product, 'productunitid', None)
+    return (
+        getattr(category, 'productcategoryname', '') or '',
+        getattr(unit, 'productunitname', '') or '',
+    )
+
+
 def _serialize_supplier_catalog_product(sp, request=None):
     cat_obj = sp.category
     unit_obj = sp.unit
