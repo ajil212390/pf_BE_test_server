@@ -1,5 +1,6 @@
 import csv
 import io
+import json
 import re
 from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
@@ -60,7 +61,6 @@ def resolve_company_by_gst(gst_clean):
             if _normalize_gst(comp.companygstnumber) == gst_clean:
                 return comp
     except Exception:
-        # Column might not exist yet if SQL migration hasn't run.
         pass
 
     pattern = re.compile(
@@ -193,7 +193,9 @@ def reconcile_pending_bills_for_company(company):
             row.status = 'mapped'
             row.mapped_company = company
             row.mapped_at = now
-            row.save(update_fields=['status', 'mapped_company', 'mapped_at', 'updated_at'])
+            row.save(
+                update_fields=['status', 'mapped_company', 'mapped_at', 'updated_at']
+            )
             linked += 1
     return linked
 
@@ -223,7 +225,6 @@ def _parse_date_cell(val):
     if isinstance(val, date):
         return val
     if isinstance(val, (int, float)):
-        # Excel serial date (days since 1899-12-30)
         try:
             if 1000 < val < 100000:
                 return (datetime(1899, 12, 30) + timedelta(days=int(val))).date()
@@ -361,13 +362,170 @@ def _extract_rows_from_upload(uploaded_file):
     try:
         import openpyxl
 
-        wb = openpyxl.load_workbook(io.BytesIO(raw_bytes), data_only=True, read_only=True)
+        wb = openpyxl.load_workbook(
+            io.BytesIO(raw_bytes), data_only=True, read_only=True
+        )
         ws = wb.active
         rows = [list(r) for r in ws.iter_rows(values_only=True)]
         wb.close()
         return rows, None
     except Exception as exc:
         return None, f'Unable to read Excel file: {exc}'
+
+
+def _parse_sheet_to_normalized_rows(raw_rows, supplier_user):
+    """Parse raw spreadsheet grid into validated bill dicts + row errors."""
+    if not raw_rows or len(raw_rows) < 2:
+        return None, 0, ['The uploaded sheet is empty or has no data rows.'], (
+            'The uploaded sheet is empty or has no data rows.'
+        )
+
+    header_idx = None
+    col_map = {}
+    for idx, row in enumerate(raw_rows[:10]):
+        candidate = {}
+        for col_i, cell in enumerate(row):
+            field = _canonical_header(cell)
+            if field and field not in candidate:
+                candidate[field] = col_i
+        if 'customer_gst' in candidate and (
+            'bill_no' in candidate or 'amount' in candidate
+        ):
+            header_idx = idx
+            col_map = candidate
+            break
+
+    if header_idx is None:
+        msg = (
+            'Could not find required columns. Include columns for '
+            '"Customer GST", "Bill No", and "Amount".'
+        )
+        return None, 0, [msg], msg
+
+    missing_required = [
+        col for col in ('customer_gst', 'bill_no', 'amount') if col not in col_map
+    ]
+    if missing_required:
+        msg = f'Missing required column(s): {", ".join(missing_required)}'
+        return None, 0, [msg], msg
+
+    def _cell(row, key):
+        c_idx = col_map.get(key)
+        if c_idx is None or c_idx >= len(row):
+            return None
+        return row[c_idx]
+
+    today = timezone.now().date()
+    parsed = []
+    errors = []
+    skipped = 0
+
+    for row_num, row in enumerate(raw_rows[header_idx + 1 :], start=header_idx + 2):
+        if not row or all(cell is None or str(cell).strip() == '' for cell in row):
+            continue
+
+        gst_clean = _normalize_gst(_cell(row, 'customer_gst'))
+        bill_no = str(_cell(row, 'bill_no') or '').strip()
+        amount = _parse_decimal(_cell(row, 'amount'), default=Decimal('0.00'))
+
+        if not gst_clean or not bill_no or amount <= Decimal('0.00'):
+            skipped += 1
+            if len(errors) < 10:
+                errors.append(
+                    f'Row {row_num}: Requires Customer GST, Bill No, and Amount > 0.'
+                )
+            continue
+
+        bill_date = _parse_date_cell(_cell(row, 'bill_date')) or today
+        due_date = _parse_date_cell(_cell(row, 'due_date')) or (
+            bill_date + timedelta(days=30)
+        )
+        paid_raw = _cell(row, 'paid_amount')
+        bal_raw = _cell(row, 'balance')
+        paid_amount = _parse_decimal(paid_raw, default=Decimal('0.00'))
+        if bal_raw is not None and str(bal_raw).strip() != '':
+            balance = max(Decimal('0.00'), _parse_decimal(bal_raw, default=amount))
+            if paid_raw is None or str(paid_raw).strip() == '':
+                paid_amount = max(Decimal('0.00'), amount - balance)
+        else:
+            balance = max(Decimal('0.00'), amount - paid_amount)
+
+        bill_type = str(_cell(row, 'bill_type') or 'Purchase').strip() or 'Purchase'
+        narration = (
+            str(_cell(row, 'narration') or '').strip()
+            or f'Uploaded via Excel by {supplier_user.suppliername or "Supplier"}'
+        )[:500]
+
+        parsed.append({
+            'row_number': row_num,
+            'customer_gst': gst_clean,
+            'customer_name': str(_cell(row, 'customer_name') or '').strip(),
+            'bill_no': bill_no,
+            'bill_date': bill_date,
+            'due_date': due_date,
+            'amount': amount,
+            'paid_amount': paid_amount,
+            'balance': balance,
+            'bill_type': bill_type[:100],
+            'narration': narration,
+        })
+
+    return parsed, skipped, errors, None
+
+
+def _parse_json_submitted_rows(raw_items, supplier_user):
+    """Validate and normalize rows sent from the Flutter preview screen."""
+    today = timezone.now().date()
+    parsed = []
+    errors = []
+    skipped = 0
+
+    for idx, item in enumerate(raw_items, start=1):
+        if not isinstance(item, dict):
+            skipped += 1
+            continue
+        gst_clean = _normalize_gst(item.get('customer_gst'))
+        bill_no = str(item.get('bill_no') or '').strip()
+        amount = _parse_decimal(item.get('amount'), default=Decimal('0.00'))
+        if not gst_clean or not bill_no or amount <= Decimal('0.00'):
+            skipped += 1
+            if len(errors) < 10:
+                errors.append(
+                    f'Item {idx}: Requires Customer GST, Bill No, and Amount > 0.'
+                )
+            continue
+
+        bill_date = _parse_date_cell(item.get('bill_date')) or today
+        due_date = _parse_date_cell(item.get('due_date')) or (
+            bill_date + timedelta(days=30)
+        )
+        paid_amount = _parse_decimal(item.get('paid_amount'), default=Decimal('0.00'))
+        bal_raw = item.get('balance')
+        if bal_raw is not None and str(bal_raw).strip() != '':
+            balance = max(Decimal('0.00'), _parse_decimal(bal_raw, default=amount))
+        else:
+            balance = max(Decimal('0.00'), amount - paid_amount)
+
+        bill_type = str(item.get('bill_type') or 'Purchase').strip() or 'Purchase'
+        narration = (
+            str(item.get('narration') or '').strip()
+            or f'Uploaded via Excel by {supplier_user.suppliername or "Supplier"}'
+        )[:500]
+
+        parsed.append({
+            'row_number': item.get('row_number') or idx,
+            'customer_gst': gst_clean,
+            'customer_name': str(item.get('customer_name') or '').strip(),
+            'bill_no': bill_no,
+            'bill_date': bill_date,
+            'due_date': due_date,
+            'amount': amount,
+            'paid_amount': paid_amount,
+            'balance': balance,
+            'bill_type': bill_type[:100],
+            'narration': narration,
+        })
+    return parsed, skipped, errors
 
 
 @api_view(['GET', 'POST'])
@@ -377,10 +535,8 @@ def _extract_rows_from_upload(uploaded_file):
 def upload_supplier_bills_excel(request):
     """
     GET: Return pending (unmatched GST) Excel bill rows for the logged-in supplier.
-    POST: Parse an uploaded Excel (.xlsx) or CSV file of customer bills and map
-          each row strictly to the Company matching that row's Customer GSTIN.
-          Unmatched GSTINs are staged in PendingSupplierBill so they auto-link
-          as soon as the company adds its GSTIN in Company Profile.
+    POST: Either preview parsed Excel rows (`preview=true`) without writing to DB,
+          or persist confirmed rows (from file upload or preview `rows` JSON).
     """
     if getattr(request.user, 'role', None) != 'supplier':
         return Response(
@@ -413,7 +569,6 @@ def upload_supplier_bills_excel(request):
                     {
                         'id': r.id,
                         'customer_gst': r.customer_gst,
-                        'customer_name': r.customer_name,
                         'bill_no': r.bill_no,
                         'bill_date': str(r.bill_date),
                         'due_date': str(r.due_date) if r.due_date else '',
@@ -427,7 +582,6 @@ def upload_supplier_bills_excel(request):
                 ],
                 'required_columns': ['Customer GST', 'Bill No', 'Amount'],
                 'optional_columns': [
-                    'Customer Name',
                     'Bill Date',
                     'Due Date',
                     'Paid Amount',
@@ -439,115 +593,91 @@ def upload_supplier_bills_excel(request):
             status=status.HTTP_200_OK,
         )
 
+    is_preview = (
+        str(request.query_params.get('preview', '')).lower() == 'true'
+        or str(request.data.get('preview', '')).lower() == 'true'
+    )
+
     uploaded_file = request.FILES.get('file') or request.FILES.get('excel')
-    if not uploaded_file:
+    json_rows = request.data.get('rows') if isinstance(request.data, dict) else None
+    if isinstance(json_rows, str):
+        try:
+            json_rows = json.loads(json_rows)
+        except Exception:
+            json_rows = None
+
+    if uploaded_file:
+        raw_rows, parse_err = _extract_rows_from_upload(uploaded_file)
+        if parse_err:
+            return Response({'error': parse_err}, status=status.HTTP_400_BAD_REQUEST)
+        parsed_rows, skipped_count, row_errors, fatal_err = (
+            _parse_sheet_to_normalized_rows(raw_rows, supplier_user)
+        )
+        if fatal_err:
+            return Response({'error': fatal_err}, status=status.HTTP_400_BAD_REQUEST)
+    elif isinstance(json_rows, list) and json_rows:
+        parsed_rows, skipped_count, row_errors = _parse_json_submitted_rows(
+            json_rows, supplier_user
+        )
+    else:
         return Response(
             {'error': 'Please choose an .xlsx or .csv file to upload.'},
             status=status.HTTP_400_BAD_REQUEST,
         )
 
-    raw_rows, parse_err = _extract_rows_from_upload(uploaded_file)
-    if parse_err:
-        return Response({'error': parse_err}, status=status.HTTP_400_BAD_REQUEST)
-    if not raw_rows or len(raw_rows) < 2:
-        return Response(
-            {'error': 'The uploaded sheet is empty or has no data rows.'},
-            status=status.HTTP_400_BAD_REQUEST,
-        )
+    gst_company_cache = {}
+    for row in parsed_rows:
+        gst = row['customer_gst']
+        if gst not in gst_company_cache:
+            gst_company_cache[gst] = resolve_company_by_gst(gst)
 
-    # Locate the header row (handles optional title rows above headers)
-    header_idx = None
-    col_map = {}
-    for idx, row in enumerate(raw_rows[:10]):
-        candidate = {}
-        for col_i, cell in enumerate(row):
-            field = _canonical_header(cell)
-            if field and field not in candidate:
-                candidate[field] = col_i
-        if 'customer_gst' in candidate and (
-            'bill_no' in candidate or 'amount' in candidate
-        ):
-            header_idx = idx
-            col_map = candidate
-            break
-
-    if header_idx is None:
-        return Response(
-            {
-                'error': (
-                    'Could not find required columns. Include columns for '
-                    '"Customer GST", "Bill No", and "Amount".'
-                )
-            },
-            status=status.HTTP_400_BAD_REQUEST,
-        )
-
-    missing_required = [
-        col for col in ('customer_gst', 'bill_no', 'amount') if col not in col_map
-    ]
-    if missing_required:
+    if is_preview:
+        preview_rows = []
+        ready_count = 0
+        pending_count = 0
+        for row in parsed_rows:
+            comp = gst_company_cache.get(row['customer_gst'])
+            if comp:
+                ready_count += 1
+            else:
+                pending_count += 1
+            preview_rows.append({
+                'row_number': row['row_number'],
+                'customer_gst': row['customer_gst'],
+                'matched_company_id': comp.companyid if comp else None,
+                'matched_company_name': comp.companyname if comp else None,
+                'is_matched': comp is not None,
+                'bill_no': row['bill_no'],
+                'bill_date': str(row['bill_date']),
+                'due_date': str(row['due_date']),
+                'amount': float(row['amount']),
+                'paid_amount': float(row['paid_amount']),
+                'balance': float(row['balance']),
+                'bill_type': row['bill_type'],
+                'narration': row['narration'],
+            })
         return Response(
             {
-                'error': f'Missing required column(s): {", ".join(missing_required)}'
+                'preview': True,
+                'total_rows': len(preview_rows),
+                'ready_count': ready_count,
+                'pending_gst_count': pending_count,
+                'skipped_count': skipped_count,
+                'rows': preview_rows,
+                'errors': row_errors,
             },
-            status=status.HTTP_400_BAD_REQUEST,
+            status=status.HTTP_200_OK,
         )
 
     created_count = 0
     updated_count = 0
     pending_gst_count = 0
-    skipped_count = 0
     matched_by_company = {}
     unmatched_by_gst = {}
-    row_errors = []
-    today = timezone.now().date()
 
-    def _cell(row, key):
-        c_idx = col_map.get(key)
-        if c_idx is None or c_idx >= len(row):
-            return None
-        return row[c_idx]
-
-    for row_num, row in enumerate(raw_rows[header_idx + 1 :], start=header_idx + 2):
-        if not row or all(cell is None or str(cell).strip() == '' for cell in row):
-            continue
-
-        raw_gst = _cell(row, 'customer_gst')
-        gst_clean = _normalize_gst(raw_gst)
-        bill_no = str(_cell(row, 'bill_no') or '').strip()
-        amount = _parse_decimal(_cell(row, 'amount'), default=Decimal('0.00'))
-
-        if not gst_clean or not bill_no or amount <= Decimal('0.00'):
-            skipped_count += 1
-            if len(row_errors) < 10:
-                row_errors.append(
-                    f'Row {row_num}: Requires Customer GST, Bill No, and Amount > 0.'
-                )
-            continue
-
-        customer_name = str(_cell(row, 'customer_name') or '').strip()
-        bill_date = _parse_date_cell(_cell(row, 'bill_date')) or today
-        due_date = _parse_date_cell(_cell(row, 'due_date')) or (
-            bill_date + timedelta(days=30)
-        )
-
-        paid_raw = _cell(row, 'paid_amount')
-        bal_raw = _cell(row, 'balance')
-        paid_amount = _parse_decimal(paid_raw, default=Decimal('0.00'))
-        if bal_raw is not None and str(bal_raw).strip() != '':
-            balance = max(Decimal('0.00'), _parse_decimal(bal_raw, default=amount))
-            if paid_raw is None or str(paid_raw).strip() == '':
-                paid_amount = max(Decimal('0.00'), amount - balance)
-        else:
-            balance = max(Decimal('0.00'), amount - paid_amount)
-
-        bill_type = str(_cell(row, 'bill_type') or 'Purchase').strip() or 'Purchase'
-        narration = (
-            str(_cell(row, 'narration') or '').strip()
-            or f'Uploaded via Excel by {supplier_user.suppliername or "Supplier"}'
-        )[:500]
-
-        matched_company = resolve_company_by_gst(gst_clean)
+    for row in parsed_rows:
+        gst_clean = row['customer_gst']
+        matched_company = gst_company_cache.get(gst_clean)
         if matched_company:
             with transaction.atomic():
                 local_supplier = _find_or_create_local_supplier(
@@ -555,26 +685,25 @@ def upload_supplier_bills_excel(request):
                 )
                 _, is_created = _upsert_supplier_bill(
                     local_supplier=local_supplier,
-                    bill_no=bill_no,
-                    bill_date=bill_date,
-                    due_date=due_date,
-                    bill_amount=amount,
-                    paid_amount=paid_amount,
-                    balance=balance,
-                    bill_type=bill_type,
-                    narration=narration,
+                    bill_no=row['bill_no'],
+                    bill_date=row['bill_date'],
+                    due_date=row['due_date'],
+                    bill_amount=row['amount'],
+                    paid_amount=row['paid_amount'],
+                    balance=row['balance'],
+                    bill_type=row['bill_type'],
+                    narration=row['narration'],
                 )
                 if is_created:
                     created_count += 1
                 else:
                     updated_count += 1
 
-                # Mark any prior staged entry for this bill as mapped
                 try:
                     PendingSupplierBill.objects.filter(
                         supplier_user=supplier_user,
                         customer_gst__iexact=gst_clean,
-                        bill_no=bill_no,
+                        bill_no=row['bill_no'],
                         status='pending',
                     ).update(
                         status='mapped',
@@ -597,23 +726,23 @@ def upload_supplier_bills_excel(request):
                 },
             )
             bucket['bills_count'] += 1
-            bucket['total_amount'] += float(amount)
-            bucket['balance'] += float(balance)
+            bucket['total_amount'] += float(row['amount'])
+            bucket['balance'] += float(row['balance'])
         else:
             try:
                 PendingSupplierBill.objects.update_or_create(
                     supplier_user=supplier_user,
                     customer_gst=gst_clean,
-                    bill_no=bill_no,
+                    bill_no=row['bill_no'],
                     defaults={
-                        'customer_name': customer_name[:200],
-                        'bill_date': bill_date,
-                        'due_date': due_date,
-                        'bill_amount': amount,
-                        'paid_amount': paid_amount,
-                        'balance': balance,
-                        'bill_type': bill_type[:100],
-                        'narration': narration,
+                        'customer_name': row['customer_name'][:200],
+                        'bill_date': row['bill_date'],
+                        'due_date': row['due_date'],
+                        'bill_amount': row['amount'],
+                        'paid_amount': row['paid_amount'],
+                        'balance': row['balance'],
+                        'bill_type': row['bill_type'][:100],
+                        'narration': row['narration'],
                         'status': 'pending',
                         'mapped_company': None,
                         'mapped_at': None,
@@ -624,17 +753,18 @@ def upload_supplier_bills_excel(request):
                     gst_clean,
                     {
                         'gst': gst_clean,
-                        'customer_name': customer_name or 'Unregistered Company',
                         'bills_count': 0,
                         'total_amount': 0.0,
                     },
                 )
                 ub['bills_count'] += 1
-                ub['total_amount'] += float(amount)
+                ub['total_amount'] += float(row['amount'])
             except Exception as exc:
                 skipped_count += 1
                 if len(row_errors) < 10:
-                    row_errors.append(f'Row {row_num}: Could not stage bill ({exc}).')
+                    row_errors.append(
+                        f'Row {row["row_number"]}: Could not stage bill ({exc}).'
+                    )
 
     return Response(
         {
