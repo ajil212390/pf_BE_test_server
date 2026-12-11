@@ -2,6 +2,8 @@ import csv
 import io
 import json
 import re
+import zipfile
+import xml.etree.ElementTree as ET
 from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 
@@ -348,6 +350,91 @@ def _canonical_header(raw_header):
     return None
 
 
+def _col_ref_to_index(cell_ref):
+    letters = ''.join(ch for ch in (cell_ref or '') if ch.isalpha()).upper()
+    idx = 0
+    for ch in letters:
+        idx = idx * 26 + (ord(ch) - ord('A') + 1)
+    return max(0, idx - 1)
+
+
+def _extract_xlsx_via_stdlib(raw_bytes):
+    """Zero-dependency .xlsx reader using zipfile + xml.etree.ElementTree."""
+    with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
+        names = set(zf.namelist())
+        shared_strings = []
+        if 'xl/sharedStrings.xml' in names:
+            ss_root = ET.fromstring(zf.read('xl/sharedStrings.xml'))
+            for si in ss_root.iter():
+                if si.tag.endswith('}si') or si.tag == 'si':
+                    parts = [
+                        t.text or ''
+                        for t in si.iter()
+                        if t.tag.endswith('}t') or t.tag == 't'
+                    ]
+                    shared_strings.append(''.join(parts))
+
+        sheet_paths = sorted(
+            n for n in names if n.startswith('xl/worksheets/sheet') and n.endswith('.xml')
+        )
+        if not sheet_paths:
+            return []
+
+        sheet_root = ET.fromstring(zf.read(sheet_paths[0]))
+        rows = []
+        for row_el in sheet_root.iter():
+            if not (row_el.tag.endswith('}row') or row_el.tag == 'row'):
+                continue
+            row_cells = {}
+            max_col = -1
+            for c_el in row_el:
+                if not (c_el.tag.endswith('}c') or c_el.tag == 'c'):
+                    continue
+                col_idx = _col_ref_to_index(c_el.attrib.get('r', ''))
+                if c_el.attrib.get('r', '') == '':
+                    col_idx = max_col + 1
+                max_col = max(max_col, col_idx)
+                cell_type = c_el.attrib.get('t', '')
+
+                val = None
+                if cell_type == 'inlineStr':
+                    parts = [
+                        t.text or ''
+                        for t in c_el.iter()
+                        if t.tag.endswith('}t') or t.tag == 't'
+                    ]
+                    val = ''.join(parts)
+                else:
+                    v_el = next(
+                        (
+                            ch
+                            for ch in c_el
+                            if ch.tag.endswith('}v') or ch.tag == 'v'
+                        ),
+                        None,
+                    )
+                    if v_el is not None and v_el.text is not None:
+                        raw_v = v_el.text
+                        if cell_type == 's':
+                            try:
+                                val = shared_strings[int(raw_v)]
+                            except (ValueError, IndexError):
+                                val = raw_v
+                        elif cell_type in ('str', 'b', 'e'):
+                            val = raw_v
+                        else:
+                            try:
+                                num = float(raw_v)
+                                val = int(num) if num.is_integer() else num
+                            except ValueError:
+                                val = raw_v
+                row_cells[col_idx] = val
+
+            if max_col >= 0:
+                rows.append([row_cells.get(i) for i in range(max_col + 1)])
+        return rows
+
+
 def _extract_rows_from_upload(uploaded_file):
     filename = str(getattr(uploaded_file, 'name', '') or '').lower()
     raw_bytes = uploaded_file.read()
@@ -369,6 +456,11 @@ def _extract_rows_from_upload(uploaded_file):
         rows = [list(r) for r in ws.iter_rows(values_only=True)]
         wb.close()
         return rows, None
+    except ImportError:
+        try:
+            return _extract_xlsx_via_stdlib(raw_bytes), None
+        except Exception as exc:
+            return None, f'Unable to read Excel file: {exc}'
     except Exception as exc:
         return None, f'Unable to read Excel file: {exc}'
 
