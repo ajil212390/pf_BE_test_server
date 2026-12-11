@@ -10,6 +10,7 @@ from rest_framework import serializers
 
 from ..models import Company, CompanyImage, Users, EndUser, Supplieruser, Supplier, CoinTransaction
 from ..serializers import build_company_logo_url, build_company_images, build_supplier_logo_url
+from .supplier_excel_views import reconcile_pending_bills_for_company, _normalize_gst
 from ..password_utils import hash_password, verify_and_upgrade_password
 from ..api_auth import issue_access_token
 from ..api_auth import RoleTokenAuthentication
@@ -252,6 +253,7 @@ def login_user(request):
                 'companyid': company.companyid if company else None,
                 'companyname': company.companyname if company else '',
                 'companyphonenumber': str(company.companyphonenumber) if company and company.companyphonenumber else '',
+                'companygstnumber': getattr(company, 'companygstnumber', '') or '' if company else '',
                 'companylogourl': build_company_logo_url(company, request),
                 'companyimages': build_company_images(company, request),
                 'companyphotourls': [img['url'] for img in build_company_images(company, request)],
@@ -329,6 +331,13 @@ def update_company(request):
                 phone_val = str(data['companyphonenumber']).strip()
                 company.companyphonenumber = phone_val if phone_val else None
 
+            gst_updated = False
+            if 'companygstnumber' in data or 'gst_number' in data:
+                raw_gst = data.get('companygstnumber') if 'companygstnumber' in data else data.get('gst_number')
+                gst_val = _normalize_gst(raw_gst)
+                company.companygstnumber = gst_val or None
+                gst_updated = True
+
             uploaded_logo = request.FILES.get('companylogo') or request.FILES.get('companylogopath')
             remove_logo = str(data.get('remove_logo', '')).lower() == 'true'
             _apply_logo_update(company, 'companylogopath', uploaded_logo, remove_logo, 'company_logos', company.companyid)
@@ -338,11 +347,14 @@ def update_company(request):
                 _save_company_gallery_files(company, gallery_files)
 
             company.save()
+            reconciled_count = reconcile_pending_bills_for_company(company) if gst_updated else 0
             gallery_items = build_company_images(company, request)
             return Response({
                 'message': 'Company updated successfully',
                 'companyname': company.companyname,
                 'companyphonenumber': str(company.companyphonenumber) if company.companyphonenumber else '',
+                'companygstnumber': getattr(company, 'companygstnumber', '') or '',
+                'reconciled_bills_count': reconciled_count,
                 'companylogourl': build_company_logo_url(company, request),
                 'companyimages': gallery_items,
                 'companyphotourls': [item['url'] for item in gallery_items],

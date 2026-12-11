@@ -34,6 +34,7 @@ class Company(models.Model):
     coins_balance = models.IntegerField(default=1000, db_column='coins_balance')
     premium_tokens_balance = models.IntegerField(default=500, db_column='premium_tokens_balance')
     companylogopath = models.ImageField(upload_to='company_logos/', max_length=2000, blank=True, null=True, db_column='companylogopath')
+    companygstnumber = models.CharField(max_length=50, blank=True, null=True, db_column='companygstnumber')
 
     class Meta:
         managed = False
@@ -468,3 +469,41 @@ class PremiumTokenTransaction(models.Model):
     class Meta:
         managed = False
         db_table = 'premium_token_transaction'
+
+
+class PendingSupplierBill(models.Model):
+    """Staging rows from supplier Excel uploads whose customer GSTIN has not matched a company yet."""
+    id = models.AutoField(primary_key=True)
+    supplier_user = models.ForeignKey(
+        Supplieruser,
+        on_delete=models.CASCADE,
+        db_column='supplier_user_id',
+        related_name='pending_excel_bills',
+    )
+    customer_gst = models.CharField(max_length=50, db_index=True)
+    customer_name = models.CharField(max_length=200, blank=True, default='')
+    bill_no = models.CharField(max_length=100)
+    bill_date = models.DateField()
+    due_date = models.DateField(null=True, blank=True)
+    bill_amount = models.DecimalField(max_digits=18, decimal_places=2)
+    paid_amount = models.DecimalField(max_digits=18, decimal_places=2, default=0)
+    balance = models.DecimalField(max_digits=18, decimal_places=2, default=0)
+    bill_type = models.CharField(max_length=100, default='Purchase')
+    narration = models.CharField(max_length=500, blank=True, default='')
+    status = models.CharField(max_length=20, default='pending')  # 'pending', 'mapped'
+    mapped_company = models.ForeignKey(
+        Company,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        db_column='mapped_company_id',
+        related_name='mapped_excel_bills',
+    )
+    mapped_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        managed = True
+        db_table = 'supplier_excel_pending_bills'
+        unique_together = (('supplier_user', 'customer_gst', 'bill_no'),)

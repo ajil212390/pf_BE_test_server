@@ -346,7 +346,17 @@ def supplier_bills(request, supplier_user_id):
 
                 p_tot = sum(p['amount'] for p in matched_payments)
                 amt = float(bill.supplierbillamount or 0)
-                bal = max(0.0, amt - p_tot)
+                if p_tot == 0.0 and getattr(bill, 'paidamount', None) is not None and float(bill.paidamount or 0) > 0:
+                    p_tot = float(bill.paidamount or 0)
+                    matched_payments = [{
+                        'payment_id': f"PAY-{b_no}",
+                        'bill_no': b_no,
+                        'date': str(bill.supplierbilldate) if bill.supplierbilldate else '',
+                        'amount': p_tot,
+                        'type': 'Payment',
+                        'narration': bill.narration or f'Payment against {b_no}',
+                    }]
+                bal = float(bill.balance) if getattr(bill, 'balance', None) is not None else max(0.0, amt - p_tot)
 
                 result.append({
                     'id': bill.supplierbillid,
@@ -366,7 +376,7 @@ def supplier_bills(request, supplier_user_id):
                     'company_name': company.companyname if company else '',
                     'company_phone': str(company.companyphonenumber) if company and company.companyphonenumber else '',
                     'company_email': '',
-                    'company_gst': '',
+                    'company_gst': (getattr(company, 'companygstnumber', '') or '') if company else '',
                     'company_address': '',
                     'payments': matched_payments,
                 })
@@ -456,6 +466,8 @@ def supplier_dashboard(request, supplier_user_id):
         comp_bills_count = len(s_purchases)
         comp_amount = sum(float(b.supplierbillamount or 0) for b in s_purchases)
         comp_paid = sum(float(b.supplierbillamount or 0) for b in s_pays)
+        if comp_paid == 0.0:
+            comp_paid = sum(float(getattr(b, 'paidamount', 0) or 0) for b in s_purchases)
         comp_debit_notes = len(s_notes)
         comp_debit_amount = sum(float(b.supplierbillamount or 0) for b in s_notes)
         comp_balance = (comp_amount - comp_debit_amount) - comp_paid
