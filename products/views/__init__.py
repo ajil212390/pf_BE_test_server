@@ -64,6 +64,7 @@ from .supplier_product_views import (
 
 from .supplier_excel_views import (
     upload_supplier_bills_excel,
+    preview_supplier_bills_excel,
 )
 
 from .chat_views import (
@@ -139,7 +140,7 @@ __all__ = [
     'get_supplier_products', 'manage_supplier_products',
     'supplier_global_products', 'supplier_my_products', 'supplier_add_my_product',
     'supplier_update_delete_my_product', 'get_supplier_catalog_for_import',
-    'import_supplier_products', 'disconnect_supplier', 'upload_supplier_bills_excel',
+    'import_supplier_products', 'disconnect_supplier', 'upload_supplier_bills_excel', 'preview_supplier_bills_excel',
     # chat
     'get_company_conversations', 'get_company_executive_conversations', 'get_supplier_direct_conversations', 'get_enduser_conversations', 'get_executive_conversations', 'get_conversation_messages',
     'send_message', 'send_order_message', 'get_or_create_company_buyer_profile', 'delete_message', 'update_order_status',

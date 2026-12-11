@@ -620,16 +620,8 @@ def _parse_json_submitted_rows(raw_items, supplier_user):
     return parsed, skipped, errors
 
 
-@api_view(['GET', 'POST'])
-@authentication_classes([RoleTokenAuthentication])
-@permission_classes([IsAuthenticated])
-@parser_classes([MultiPartParser, FormParser, JSONParser])
-def upload_supplier_bills_excel(request):
-    """
-    GET: Return pending (unmatched GST) Excel bill rows for the logged-in supplier.
-    POST: Either preview parsed Excel rows (`preview=true`) without writing to DB,
-          or persist confirmed rows (from file upload or preview `rows` JSON).
-    """
+def _run_excel_upload_handler(request, force_preview=False):
+    """Shared handler for preview and upload of supplier Excel bills."""
     if getattr(request.user, 'role', None) != 'supplier':
         return Response(
             {'error': 'Only a supplier account can upload customer bills.'},
@@ -645,7 +637,7 @@ def upload_supplier_bills_excel(request):
             status=status.HTTP_404_NOT_FOUND,
         )
 
-    if request.method == 'GET':
+    if request.method == 'GET' and not force_preview:
         try:
             pending_rows = list(
                 PendingSupplierBill.objects.filter(
@@ -686,7 +678,8 @@ def upload_supplier_bills_excel(request):
         )
 
     is_preview = (
-        str(request.query_params.get('preview', '')).lower() == 'true'
+        force_preview
+        or str(request.query_params.get('preview', '')).lower() == 'true'
         or str(request.data.get('preview', '')).lower() == 'true'
     )
 
@@ -872,3 +865,20 @@ def upload_supplier_bills_excel(request):
         },
         status=status.HTTP_200_OK,
     )
+
+
+@api_view(['GET', 'POST'])
+@authentication_classes([RoleTokenAuthentication])
+@permission_classes([IsAuthenticated])
+@parser_classes([MultiPartParser, FormParser, JSONParser])
+def upload_supplier_bills_excel(request):
+    return _run_excel_upload_handler(request, force_preview=False)
+
+
+@api_view(['POST'])
+@authentication_classes([RoleTokenAuthentication])
+@permission_classes([IsAuthenticated])
+@parser_classes([MultiPartParser, FormParser, JSONParser])
+def preview_supplier_bills_excel(request):
+    """Parse an uploaded Excel/CSV file and return preview rows without saving."""
+    return _run_excel_upload_handler(request, force_preview=True)
