@@ -21,7 +21,9 @@ db.sqlite3
 media/
 *.xlsx
 *.sql
+!schema_v2_structure.sql
 *.bak
+fcm_debug.log
 
 # Platform-specific deployment files (not used)
 render.yaml

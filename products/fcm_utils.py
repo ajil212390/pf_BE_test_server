@@ -15,9 +15,12 @@ except ImportError:
     exceptions = None
     FIREBASE_AVAILABLE = False
 
+from django.conf import settings
+
 from .models import (
     CompanyUser,
     DeviceFCMToken,
+    SupplierManager,
     SupplierUser,
 )
 
@@ -55,14 +58,22 @@ if FIREBASE_AVAILABLE and not firebase_admin._apps:
 
 
 def _safe_log(msg):
+    text = str(msg)
     try:
-        sys.stdout.buffer.write((str(msg) + '\n').encode('utf-8'))
+        sys.stdout.buffer.write((text + '\n').encode('utf-8'))
         sys.stdout.buffer.flush()
     except Exception:
         try:
-            print(str(msg).encode('ascii', 'replace').decode('ascii'))
+            print(text.encode('ascii', 'replace').decode('ascii'))
         except Exception:
             pass
+    try:
+        log_path = os.path.join(settings.BASE_DIR, 'fcm_debug.log')
+        ts = time.strftime('%Y-%m-%d %H:%M:%S')
+        with open(log_path, 'a', encoding='utf-8') as f:
+            f.write(f'[{ts}] {text}\n')
+    except Exception:
+        pass
 
 
 def get_recipient_tokens(user_id, user_type):
@@ -84,15 +95,25 @@ def get_recipient_tokens(user_id, user_type):
             if cu and cu.company_id:
                 u_ids.append(cu.company_id)
 
-        elif u_type in ('supplier', 'supplieruser', 'supplier_user'):
-            target_types = ['supplier', 'supplieruser', 'user']
+        elif u_type in ('supplier', 'supplieruser', 'supplier_user', 'manager'):
+            target_types = ['supplier', 'supplieruser', 'supplier_user', 'manager', 'user']
             sup_user_ids = list(
                 SupplierUser.objects.filter(supplier_id=int(user_id)).values_list('supplier_user_id', flat=True)
             )
             u_ids.extend(sup_user_ids)
+            mgr_ids = list(
+                SupplierManager.objects.filter(supplier_id=int(user_id)).values_list('manager_id', flat=True)
+            )
+            u_ids.extend(mgr_ids)
             su = SupplierUser.objects.filter(supplier_user_id=int(user_id)).first()
             if su and su.supplier_id:
                 u_ids.append(su.supplier_id)
+            mgr = SupplierManager.objects.filter(manager_id=int(user_id)).first()
+            if mgr and mgr.supplier_id:
+                u_ids.append(mgr.supplier_id)
+
+        elif u_type in ('executive', 'company_executive'):
+            target_types = ['executive', 'company_executive', 'user']
 
         elif u_type in ('enduser', 'customer', 'end_user'):
             target_types = ['enduser', 'customer', 'end_user', 'user']
@@ -125,22 +146,9 @@ def send_push(fcm_token, title, body, data=None):
         data_payload['body'] = str(body or '')
 
         message = messaging.Message(
-            notification=messaging.Notification(
-                title=str(title or ''),
-                body=str(body or ''),
-            ),
             data=data_payload,
             android=messaging.AndroidConfig(
                 priority='high',
-                notification=messaging.AndroidNotification(
-                    channel_id='custom_sound_channel_v2',
-                    sound='notification_sound',
-                    priority='max',
-                    default_sound=False,
-                    default_vibrate_timings=True,
-                    visibility='public',
-                    click_action='FLUTTER_NOTIFICATION_CLICK',
-                ),
             ),
             apns=messaging.APNSConfig(
                 headers={
@@ -274,6 +282,8 @@ def notify_chat_message(conversation, sender_type, text_content=None, has_audio=
         base_data = {
             'type': msg_type,
             'conversation_id': str(conversation.id),
+            'conversation_type': str(getattr(conversation, 'conversation_type', '') or ''),
+            'connection_status': str(getattr(conversation, 'connection_status', '') or ''),
             'company_id': str(conversation.company_id or ''),
             'enduser_id': str(conversation.end_user_id or '') if conversation.end_user_id else '',
             'executive_id': str(conversation.executive_id or '') if conversation.executive_id else '',
@@ -350,6 +360,7 @@ def notify_new_order(conversation, cart_summary=''):
             order_data = {
                 'type': 'order',
                 'conversation_id': str(conversation.id),
+                'conversation_type': str(getattr(conversation, 'conversation_type', '') or ''),
                 'company_id': str(conversation.company_id or ''),
                 'supplier_id': str(conversation.supplier_id or ''),
                 'supplier_user_id': str(conversation.supplier_user_id or ''),
@@ -419,6 +430,24 @@ def notify_order_status(conversation, status_val):
                 send_push_to_user(conversation.company_id, 'company', exec_name, body, status_data)
             return
 
+        if conversation.supplier_id or conversation.supplier_user_id or getattr(conversation, 'conversation_type', '') == 'supplier':
+            supplier_name = _supplier_name(conversation)
+            status_data = {
+                'type': notif_type,
+                'conversation_id': str(conversation.id),
+                'conversation_type': 'supplier',
+                'company_id': str(conversation.company_id or ''),
+                'supplier_id': str(conversation.supplier_id or ''),
+                'supplier_user_id': str(conversation.supplier_user_id or ''),
+                'sender_type': 'supplier',
+                'sender_name': supplier_name,
+                'title_name': supplier_name,
+                'order_status': status_clean,
+            }
+            if conversation.company_id:
+                send_push_to_user(conversation.company_id, 'company', supplier_name, body, status_data)
+            return
+
         if not conversation.end_user_id:
             return
         company_name = _company_name(conversation)
@@ -475,7 +504,10 @@ def notify_bill_sent(conversation, text_content=None, sender_type='company'):
                 'type': 'bill',
                 'is_bill': 'true',
                 'conversation_id': str(conversation.id),
+                'conversation_type': str(getattr(conversation, 'conversation_type', '') or ''),
                 'company_id': str(conversation.company_id or ''),
+                'supplier_id': str(conversation.supplier_id or '') if conversation.supplier_id else '',
+                'supplier_user_id': str(conversation.supplier_user_id or '') if conversation.supplier_user_id else '',
                 'sender_type': str(sender_type),
                 'sender_name': sender_name,
                 'title_name': sender_name,

@@ -711,6 +711,7 @@ class DueDateExtensionApiTests(SimpleTestCase):
         client.force_authenticate(user=ApiPrincipal(payload))
         return client
 
+    @patch('products.views.bills_views.send_push_to_user')
     @patch('products.views.bills_views.transaction.atomic', side_effect=lambda: nullcontext())
     @patch('products.views.bills_views.PremiumTokenTransaction.objects.create')
     @patch('products.views.bills_views.SupplierBill.objects.filter')
@@ -731,6 +732,7 @@ class DueDateExtensionApiTests(SimpleTestCase):
         mock_bill_filter,
         mock_ptx_create,
         _mock_atomic,
+        mock_send_push,
     ):
         sup_saved = []
         comp_saved = []
@@ -813,7 +815,12 @@ class DueDateExtensionApiTests(SimpleTestCase):
         self.assertEqual(su.premium_tokens_balance, 150)
         mock_bill_filter.return_value.update.assert_called_once_with(supplierbillduedate=date(2026, 12, 25))
         mock_ptx_create.assert_called_once()
+        mock_send_push.assert_called_once()
+        self.assertEqual(mock_send_push.call_args.kwargs['data']['type'], 'due_extension_supplier_credited')
+        self.assertEqual(mock_send_push.call_args.kwargs['data']['company_name'], 'Bastian Stores')
+        self.assertEqual(mock_send_push.call_args.kwargs['data']['extension_days'], '10')
 
+    @patch('products.views.bills_views.send_push_to_user')
     @patch('products.views.bills_views.transaction.atomic', side_effect=lambda: nullcontext())
     @patch('products.views.bills_views.PremiumTokenTransaction.objects.create')
     @patch('products.views.bills_views.Commitment.objects.create')
@@ -840,6 +847,7 @@ class DueDateExtensionApiTests(SimpleTestCase):
         mock_commit_create,
         mock_ptx_create,
         _mock_atomic,
+        mock_send_push,
     ):
         bill_saved = []
         comp_saved = []
@@ -946,6 +954,14 @@ class DueDateExtensionApiTests(SimpleTestCase):
         self.assertEqual(ver_res.data['supplier_premium_tokens_balance'], 120)
         self.assertEqual(bill.supplierbillduedate, date(2026, 12, 22))
         mock_ptx_create.assert_called_once()
+        push_types = [call.kwargs['data']['type'] for call in mock_send_push.call_args_list]
+        self.assertEqual(
+            push_types,
+            ['due_extension_otp', 'due_extension_success', 'due_extension_supplier_credited'],
+        )
+        sup_push_data = mock_send_push.call_args_list[2].kwargs['data']
+        self.assertEqual(sup_push_data['company_name'], 'Bastian Stores')
+        self.assertEqual(sup_push_data['extension_days'], '7')
 
 
 class FcmTokenAndInitTests(SimpleTestCase):
@@ -972,3 +988,61 @@ class FcmTokenAndInitTests(SimpleTestCase):
         del_res = client.post('/api/delete-fcm-token/', {'fcm_token': tok}, format='json')
         self.assertEqual(del_res.status_code, 200)
         self.assertEqual(del_res.data['deleted'], 1)
+
+    @patch('products.fcm_utils.messaging.send', return_value='projects/test/messages/123')
+    def test_send_push_builds_data_only_payload(self, mock_msg_send):
+        from products.fcm_utils import send_push
+
+        tok = 'a' * 72
+        res = send_push(tok, 'Bastian Stores', 'Hello', {'type': 'chat', 'conversation_id': 9})
+        self.assertEqual(res, 'projects/test/messages/123')
+        mock_msg_send.assert_called_once()
+        sent_msg = mock_msg_send.call_args.args[0]
+        self.assertIsNone(sent_msg.notification)
+        self.assertEqual(sent_msg.data['title'], 'Bastian Stores')
+        self.assertEqual(sent_msg.data['body'], 'Hello')
+        self.assertEqual(sent_msg.data['type'], 'chat')
+        self.assertEqual(sent_msg.data['conversation_id'], '9')
+        self.assertEqual(sent_msg.android.priority, 'high')
+        self.assertIsNone(sent_msg.android.notification)
+        self.assertIsNotNone(sent_msg.apns)
+
+    @patch('products.fcm_utils.send_push_to_user')
+    def test_notify_order_status_and_chat_routing_for_supplier(self, mock_push):
+        from products.fcm_utils import notify_chat_message, notify_order_status
+
+        sup_conv = SimpleNamespace(
+            id=15,
+            conversation_type='supplier',
+            connection_status='pending',
+            company_id=4,
+            company=SimpleNamespace(company_name='Bastian Stores'),
+            end_user_id=None,
+            end_user=None,
+            executive_id=None,
+            executive=None,
+            supplier_id=8,
+            supplier=SimpleNamespace(supplier_name='Milma'),
+            supplier_user_id=12,
+            supplier_user=SimpleNamespace(supplier_user_name='Milma User'),
+        )
+
+        notify_order_status(sup_conv, 'accepted')
+        mock_push.assert_called_once()
+        args = mock_push.call_args.args
+        self.assertEqual(args[0], 4)
+        self.assertEqual(args[1], 'company')
+        self.assertEqual(args[2], 'Milma')
+        self.assertEqual(args[4]['type'], 'order_accepted')
+        self.assertEqual(args[4]['conversation_type'], 'supplier')
+        self.assertEqual(args[4]['supplier_id'], '8')
+
+        mock_push.reset_mock()
+        notify_chat_message(sup_conv, 'company', '[SUPPLIER_CONNECTION_REQUEST]\nPlease connect')
+        mock_push.assert_called_once()
+        req_args = mock_push.call_args.args
+        self.assertEqual(req_args[0], 8)
+        self.assertEqual(req_args[1], 'supplier')
+        self.assertEqual(req_args[2], 'Bastian Stores')
+        self.assertEqual(req_args[3], 'Sent a supplier connection request')
+        self.assertEqual(req_args[4]['conversation_type'], 'supplier')

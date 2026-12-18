@@ -1018,12 +1018,14 @@ def bill_commitments_view(request, bill_no=None):
                             f'(+{ext_days} Days). +{coin_cost} Premium Tokens credited.'
                         ),
                         data={
-                            'type': 'due_extension_success',
+                            'type': 'due_extension_supplier_credited',
                             'bill_id': str(eff_bill_id),
                             'bill_no': str(eff_bill_no),
                             'new_due_date': str(new_due),
+                            'extension_days': str(ext_days),
                             'token_cost': str(coin_cost),
                             'company_id': str(eff_company_id or ''),
+                            'company_name': str(company.company_name or 'Company'),
                             'supplier_id': str(eff_supplier_id),
                         },
                     )
@@ -1388,14 +1390,17 @@ def verify_and_extend_view(request):
                     f'(+{eff_days} Days). +{recorded_cost} Premium Tokens credited.'
                 ),
                 data={
-                    'type': 'due_extension_success',
+                    'type': 'due_extension_supplier_credited',
                     'bill_id': str(bill.supplierbillid),
                     'bill_no': str(bill.supplierbillno),
                     'new_due_date': eff_due_str,
+                    'extension_days': str(eff_days),
                     'token_cost': str(recorded_cost),
                     'company_tokens': str(company.premium_tokens_balance),
                     'supplier_tokens': str(supplier.premium_tokens_balance if supplier else 0),
                     'company_id': str(eff_cid),
+                    'company_name': str(comp_name),
+                    'supplier_id': str(eff_sid),
                 },
             )
     except Exception as _e:

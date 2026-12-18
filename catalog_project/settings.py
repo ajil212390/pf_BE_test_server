@@ -52,10 +52,17 @@ if IS_PRODUCTION:
     if not allowed_hosts:
         raise ImproperlyConfigured('ALLOWED_HOSTS or RENDER_EXTERNAL_HOSTNAME must be configured in production.')
     ALLOWED_HOSTS = list(dict.fromkeys(allowed_hosts))
+    _csrf_origins = [o.strip() for o in os.environ.get('CSRF_TRUSTED_ORIGINS', '').split(',') if o.strip()]
+    for _default_origin in ('http://179.197.242.241', 'https://179.197.242.241'):
+        if _default_origin not in _csrf_origins:
+            _csrf_origins.append(_default_origin)
+    CSRF_TRUSTED_ORIGINS = _csrf_origins
 else:
     DEBUG = os.environ.get('DEBUG', 'True').strip().lower() in {'1', 'true', 'yes'}
     ALLOWED_HOSTS = ['*']
     CSRF_TRUSTED_ORIGINS = [
+        'http://179.197.242.241',
+        'https://179.197.242.241',
         'https://*.devtunnels.ms',
         'http://localhost:8000',
         'http://127.0.0.1:8000',
@@ -65,8 +72,14 @@ SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
 # Set SECURE_SSL_REDIRECT=True in .env only AFTER you have SSL (HTTPS) configured.
 # Leaving it False on HTTP-only VPS prevents infinite redirect loops.
 SECURE_SSL_REDIRECT = os.environ.get('SECURE_SSL_REDIRECT', 'False').strip().lower() in {'1', 'true', 'yes'}
-SESSION_COOKIE_SECURE = IS_PRODUCTION
-CSRF_COOKIE_SECURE = IS_PRODUCTION
+SESSION_COOKIE_SECURE = os.environ.get(
+    'SESSION_COOKIE_SECURE',
+    'True' if SECURE_SSL_REDIRECT else 'False',
+).strip().lower() in {'1', 'true', 'yes'}
+CSRF_COOKIE_SECURE = os.environ.get(
+    'CSRF_COOKIE_SECURE',
+    'True' if SECURE_SSL_REDIRECT else 'False',
+).strip().lower() in {'1', 'true', 'yes'}
 # HSTS only makes sense with SSL — disable until HTTPS is set up
 SECURE_HSTS_SECONDS = int(os.environ.get('SECURE_HSTS_SECONDS', '0'))
 SECURE_HSTS_INCLUDE_SUBDOMAINS = IS_PRODUCTION
@@ -143,7 +156,6 @@ elif IS_PRODUCTION:
     raise ImproperlyConfigured('DATABASE_URL must be configured in production.')
 
 if IS_PRODUCTION:
-    CORS_ALLOW_ALL_ORIGINS = False
     _origins = []
     for origin in os.environ.get('CORS_ALLOWED_ORIGINS', '').split(','):
         o = origin.strip()
@@ -152,7 +164,11 @@ if IS_PRODUCTION:
                 _origins.append(f'http://{o}')
             else:
                 _origins.append(o)
-    CORS_ALLOWED_ORIGINS = _origins
+    if _origins:
+        CORS_ALLOW_ALL_ORIGINS = False
+        CORS_ALLOWED_ORIGINS = _origins
+    else:
+        CORS_ALLOW_ALL_ORIGINS = True
 else:
     CORS_ALLOW_ALL_ORIGINS = True
 
