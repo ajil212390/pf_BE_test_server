@@ -1,128 +1,115 @@
 from django.db import models
 
-class Productcategory(models.Model):
-    productcategoryid = models.AutoField(primary_key=True)
-    productcategoryname = models.CharField(max_length=100)
+
+class Maincategory(models.Model):
+    maincategoryid = models.AutoField(primary_key=True, db_column='maincategoryid')
+    maincategoryname = models.CharField(max_length=200, db_column='maincategoryname')
 
     class Meta:
         managed = False
-        db_table = 'productcategory'
+        db_table = 'maincategory'
+
+
+class Subcategory(models.Model):
+    subcategoryid = models.AutoField(primary_key=True, db_column='subcategoryid')
+    maincategory = models.ForeignKey(
+        Maincategory, on_delete=models.DO_NOTHING, null=True, blank=True, db_column='maincategoryid'
+    )
+    subcategoryname = models.CharField(max_length=200, db_column='subcategoryname')
+
+    class Meta:
+        managed = False
+        db_table = 'subcategory'
+
 
 class Productunit(models.Model):
-    productunitid = models.AutoField(primary_key=True)
-    productunitname = models.CharField(max_length=50)
+    unitid = models.AutoField(primary_key=True, db_column='unitid')
+    unitname = models.CharField(max_length=200, db_column='unitname')
 
     class Meta:
         managed = False
         db_table = 'productunit'
 
-class Companycategory(models.Model):
-    categoryid = models.AutoField(primary_key=True)
-    categoryname = models.CharField(max_length=30)
+
+class GlobalProduct(models.Model):
+    global_product_id = models.AutoField(primary_key=True, db_column='global_product_id')
+    global_product_name = models.CharField(max_length=200, db_column='global_product_name')
+    unit = models.ForeignKey(
+        Productunit, on_delete=models.DO_NOTHING, null=True, blank=True, db_column='unitid'
+    )
+    subcategory = models.ForeignKey(
+        Subcategory, on_delete=models.DO_NOTHING, null=True, blank=True, db_column='subcategoryid'
+    )
+    global_image_path = models.CharField(max_length=500, null=True, blank=True, db_column='global_image_path')
+    createdat = models.DateTimeField(null=True, blank=True, db_column='createdat')
 
     class Meta:
         managed = False
-        db_table = 'companycategory'
+        db_table = 'global_product'
+
+
+class CompanyCategory(models.Model):
+    company_category_id = models.AutoField(primary_key=True, db_column='company_category_id')
+    company_category_name = models.CharField(max_length=200, unique=True, db_column='company_category_name')
+
+    class Meta:
+        managed = False
+        db_table = 'company_category'
+
 
 class Company(models.Model):
-    companyid = models.AutoField(primary_key=True)
-    companyname = models.CharField(max_length=200)
-    companyphonenumber = models.BigIntegerField(blank=True, null=True)
-    companylocation = models.CharField(max_length=200, blank=True, null=True)
-    companyaddress = models.TextField(blank=True, null=True)
-    categoryid = models.ForeignKey(Companycategory, models.DO_NOTHING, db_column='categoryid', blank=True, null=True)
+    companyid = models.AutoField(primary_key=True, db_column='companyid')
+    company_name = models.CharField(max_length=500, db_column='company_name')
+    company_address = models.CharField(max_length=500, null=True, blank=True, db_column='company_address')
+    company_phone = models.CharField(max_length=200, db_column='company_phone')
+    company_logo_path = models.CharField(max_length=200, null=True, blank=True, db_column='company_logo_path')
+    company_coordinates = models.CharField(max_length=200, null=True, blank=True, db_column='company_coordinates')
+    company_gst = models.CharField(max_length=200, null=True, blank=True, db_column='company_gst')
+    company_category = models.ForeignKey(
+        CompanyCategory, on_delete=models.SET_NULL, null=True, blank=True, db_column='company_category_id'
+    )
     coins_balance = models.IntegerField(default=1000, db_column='coins_balance')
     premium_tokens_balance = models.IntegerField(default=500, db_column='premium_tokens_balance')
-    companylogopath = models.ImageField(upload_to='company_logos/', max_length=2000, blank=True, null=True, db_column='companylogopath')
-    companygstnumber = models.CharField(max_length=50, blank=True, null=True, db_column='companygstnumber')
 
     class Meta:
         managed = False
         db_table = 'company'
 
 
-class CompanyImage(models.Model):
-    """Gallery photos uploaded by a company for its storefront profile."""
-    id = models.AutoField(primary_key=True)
+class CompanyUser(models.Model):
+    company_user_id = models.AutoField(primary_key=True, db_column='company_user_id')
+    company_user_name = models.CharField(max_length=200, db_column='company_user_name')
+    company_user_password = models.CharField(max_length=500, db_column='company_user_password')
     company = models.ForeignKey(
-        Company,
-        on_delete=models.CASCADE,
-        db_column='companyid',
-        related_name='gallery_images',
+        Company, on_delete=models.DO_NOTHING, null=True, blank=True, db_column='companyid'
     )
-    imagepath = models.ImageField(
-        upload_to='company_gallery/',
-        max_length=2000,
-        db_column='imagepath',
+
+    class Meta:
+        managed = False
+        db_table = 'company_user'
+
+
+class CompanyImage(models.Model):
+    id = models.AutoField(primary_key=True, db_column='id')
+    company = models.ForeignKey(
+        Company, on_delete=models.CASCADE, related_name='gallery_images', db_column='companyid'
     )
-    created_at = models.DateTimeField(auto_now_add=True)
-
-    class Meta:
-        managed = True
-        db_table = 'company_images'
-        ordering = ['id']
-
-class Users(models.Model):
-    userid = models.AutoField(primary_key=True)
-    username = models.CharField(max_length=120)
-    useremail = models.CharField(unique=True, max_length=200, blank=True, null=True)
-    userpassword = models.CharField(max_length=120)
-    companyid = models.ForeignKey(Company, models.DO_NOTHING, db_column='companyid', blank=True, null=True)
+    image_path = models.CharField(max_length=500, db_column='image_path')
+    created_at = models.DateTimeField(auto_now_add=True, db_column='created_at')
 
     class Meta:
         managed = False
-        db_table = 'users'
+        db_table = 'company_image'
 
-class Products(models.Model):
-    productid = models.AutoField(primary_key=True)
-    productname = models.CharField(max_length=150)
-    productcategoryid = models.ForeignKey(Productcategory, models.DO_NOTHING, db_column='productcategoryid', blank=True, null=True)
-    productunitid = models.ForeignKey(Productunit, models.DO_NOTHING, db_column='productunitid', blank=True, null=True)
-    productprice = models.DecimalField(max_digits=18, decimal_places=2, default=0)
-    productphotopath = models.ImageField(upload_to='', max_length=2000, blank=True, null=True, db_column='productphotopath')
-    dateadded = models.DateField(blank=True, null=True)
-    userid = models.ForeignKey(Users, models.DO_NOTHING, db_column='userid', blank=True, null=True)
-    companyid = models.ForeignKey(Company, models.DO_NOTHING, db_column='companyid', blank=True, null=True)
-    createdat = models.DateTimeField(auto_now_add=True, blank=True, null=True)
-    addtype = models.CharField(max_length=10, default='Single', blank=True, null=True)
-
-    class Meta:
-        managed = False
-        db_table = 'products'
-
-class Customer(models.Model):
-    customerid = models.AutoField(primary_key=True)
-    customername = models.CharField(max_length=200)
-    customerphonenumber = models.CharField(max_length=20, blank=True, null=True)
-    customeraddress = models.CharField(max_length=500, blank=True, null=True)
-    customeremail = models.CharField(max_length=200, blank=True, null=True)
-    customercurrentbal = models.DecimalField(max_digits=18, decimal_places=2, blank=True, null=True)
-    customeropeningbal = models.DecimalField(max_digits=18, decimal_places=2, blank=True, null=True)
-    customerpincode = models.CharField(max_length=20, blank=True, null=True)
-    customergst = models.CharField(max_length=50, blank=True, null=True)
-    customerstate = models.CharField(max_length=100, blank=True, null=True)
-    customerpanno = models.CharField(max_length=20, blank=True, null=True)
-    companyid = models.ForeignKey(Company, models.DO_NOTHING, db_column='companyid')
-
-    class Meta:
-        managed = False
-        db_table = 'customer'
 
 class Supplier(models.Model):
-    supplierid = models.AutoField(primary_key=True)
-    suppliername = models.CharField(max_length=200)
-    supplierphonenumber = models.CharField(max_length=20, blank=True, null=True)
-    supplieraddress = models.CharField(max_length=500, blank=True, null=True)
-    supplieremail = models.CharField(max_length=200, blank=True, null=True)
-    suppliercurrentbal = models.DecimalField(max_digits=18, decimal_places=2, blank=True, null=True)
-    supplieropeningbal = models.DecimalField(max_digits=18, decimal_places=2, blank=True, null=True)
-    supplierpincode = models.CharField(max_length=20, blank=True, null=True)
-    suppliergst = models.CharField(max_length=50, blank=True, null=True)
-    isconnected = models.SmallIntegerField(default=0, db_column='isconnected')
-    supplierstate = models.CharField(max_length=100, blank=True, null=True)
-    supplierpanno = models.CharField(max_length=20, blank=True, null=True)
-    companyid = models.ForeignKey(Company, models.DO_NOTHING, db_column='companyid')
-    location_coordinates = models.CharField(max_length=255, blank=True, null=True, db_column='location_coordinates')
+    supplierid = models.AutoField(primary_key=True, db_column='supplierid')
+    supplier_name = models.CharField(max_length=200, db_column='supplier_name')
+    supplier_address = models.CharField(max_length=200, null=True, blank=True, db_column='supplier_address')
+    supplier_phone = models.CharField(max_length=200, db_column='supplier_phone')
+    supplier_logo_path = models.CharField(max_length=200, null=True, blank=True, db_column='supplier_logo_path')
+    supplier_coordinates = models.CharField(max_length=200, null=True, blank=True, db_column='supplier_coordinates')
+    supplier_gst = models.CharField(max_length=200, null=True, blank=True, db_column='supplier_gst')
     coins_balance = models.IntegerField(default=0, db_column='coins_balance')
     premium_tokens_balance = models.IntegerField(default=0, db_column='premium_tokens_balance')
 
@@ -130,320 +117,410 @@ class Supplier(models.Model):
         managed = False
         db_table = 'supplier'
 
-class CustomerBill(models.Model):
-    customerbillid = models.AutoField(primary_key=True)
-    customerid = models.ForeignKey(Customer, models.DO_NOTHING, db_column='customerid')
-    customerbillno = models.CharField(max_length=100)
-    customerbilldate = models.DateField()
-    customerbillamount = models.DecimalField(max_digits=18, decimal_places=2)
-    customerbillduedate = models.DateField(blank=True, null=True)
-    paidamount = models.DecimalField(max_digits=18, decimal_places=2, blank=True, null=True)
-    balance = models.DecimalField(max_digits=18, decimal_places=2, blank=True, null=True)
-    narration = models.CharField(max_length=500, blank=True, null=True)
-    customerbilltype = models.CharField(max_length=100, blank=True, null=True)
+
+class SupplierUser(models.Model):
+    supplier_user_id = models.AutoField(primary_key=True, db_column='supplier_user_id')
+    supplier_user_name = models.CharField(max_length=200, db_column='supplier_user_name')
+    supplier_user_password = models.CharField(max_length=500, db_column='supplier_user_password')
+    supplier = models.ForeignKey(
+        Supplier, on_delete=models.DO_NOTHING, null=True, blank=True, db_column='supplierid'
+    )
+    coins_balance = models.IntegerField(default=1000, db_column='coins_balance')
+    premium_tokens_balance = models.IntegerField(default=0, db_column='premium_tokens_balance')
 
     class Meta:
         managed = False
-        db_table = 'customerbill'
+        db_table = 'supplier_user'
 
-class SupplierBill(models.Model):
-    supplierbillid = models.AutoField(primary_key=True)
-    supplierid = models.ForeignKey(Supplier, models.DO_NOTHING, db_column='supplierid')
-    supplierbillno = models.CharField(max_length=100)
-    supplierbilldate = models.DateField()
-    supplierbillamount = models.DecimalField(max_digits=18, decimal_places=2)
-    supplierbillduedate = models.DateField(blank=True, null=True)
-    paidamount = models.DecimalField(max_digits=18, decimal_places=2, blank=True, null=True)
-    balance = models.DecimalField(max_digits=18, decimal_places=2, blank=True, null=True)
-    narration = models.CharField(max_length=500, blank=True, null=True)
-    supplierbilltype = models.CharField(max_length=100, blank=True, null=True)
+
+class CompanySupplierMap(models.Model):
+    company_supplier_map_id = models.AutoField(primary_key=True, db_column='company_supplier_map_id')
+    company = models.ForeignKey(Company, on_delete=models.DO_NOTHING, db_column='companyid')
+    supplier = models.ForeignKey(Supplier, on_delete=models.DO_NOTHING, db_column='supplierid')
+    is_active = models.BooleanField(default=True, null=True, blank=True, db_column='is_active')
+    createdat = models.DateTimeField(null=True, blank=True, db_column='createdat')
 
     class Meta:
         managed = False
-        db_table = 'supplierbill'
+        db_table = 'company_supplier_map'
+
+
+class SupplierProducts(models.Model):
+    supplier_product_id = models.AutoField(primary_key=True, db_column='supplier_product_id')
+    supplier_product_name = models.CharField(max_length=200, db_column='supplier_product_name')
+    global_product = models.ForeignKey(GlobalProduct, on_delete=models.DO_NOTHING, db_column='global_product_id')
+    supplier = models.ForeignKey(Supplier, on_delete=models.DO_NOTHING, db_column='supplierid')
+
+    class Meta:
+        managed = False
+        db_table = 'supplier_products'
+
+
+class ProductMapping(models.Model):
+    product_map_id = models.AutoField(primary_key=True, db_column='product_map_id')
+    supplier_product = models.ForeignKey(
+        SupplierProducts,
+        on_delete=models.DO_NOTHING,
+        null=True,
+        blank=True,
+        db_column='supplier_product_id',
+    )
+    company_supplier_map = models.ForeignKey(
+        CompanySupplierMap,
+        on_delete=models.DO_NOTHING,
+        null=True,
+        blank=True,
+        db_column='company_supplier_map_id',
+    )
+
+    class Meta:
+        managed = False
+        db_table = 'product_mapping'
+
 
 class EndUser(models.Model):
-    endsuerid = models.AutoField(primary_key=True, db_column='endsuerid')  # DB typo, kept as-is
-    endusername = models.CharField(max_length=100, unique=True, db_column='endusername')
-    enduserpassword = models.CharField(max_length=100, blank=True, null=True, db_column='enduserpassword')
-    enduseremail = models.CharField(max_length=100, blank=True, null=True, db_column='enduseremail')
-    enduserphone = models.CharField(max_length=20, blank=True, null=True, db_column='enduserphone')
+    end_user_id = models.AutoField(primary_key=True, db_column='end_user_id')
+    end_user_name = models.CharField(max_length=200, db_column='end_user_name')
+    end_user_password = models.CharField(max_length=200, db_column='end_user_password')
+    end_user_phone = models.CharField(max_length=200, db_column='end_user_phone')
+    end_user_email = models.CharField(max_length=200, null=True, blank=True, db_column='end_user_email')
+    end_user_address = models.CharField(max_length=200, null=True, blank=True, db_column='end_user_address')
     coins_balance = models.IntegerField(default=1000, db_column='coins_balance')
     is_verified_customer = models.BooleanField(default=True, db_column='is_verified_customer')
     completed_orders_count = models.IntegerField(default=0, db_column='completed_orders_count')
 
     class Meta:
         managed = False
-        db_table = 'enduser'
+        db_table = 'end_user'
 
-class Supplieruser(models.Model):
-    supplieruserid = models.AutoField(primary_key=True)
-    supplierid = models.ForeignKey(Supplier, models.DO_NOTHING, db_column='supplierid', blank=True, null=True)
-    suppliername = models.CharField(max_length=200, blank=True, null=True)
-    supplierusername = models.CharField(max_length=25, blank=True, null=True)
-    supplieruserphone = models.CharField(max_length=20, blank=True, null=True)
-    supplieruseremail = models.CharField(max_length=30, blank=True, null=True)
-    supplierusergstnumber = models.CharField(max_length=50, blank=True, null=True)
-    supplieruseraddress = models.CharField(max_length=100, blank=True, null=True)
-    supplieruserpassword = models.CharField(max_length=100, blank=True, null=True)
-    location_coordinates = models.CharField(max_length=255, blank=True, null=True, db_column='location_coordinates')
-    coins_balance = models.IntegerField(default=1000, db_column='coins_balance')
-    premium_tokens_balance = models.IntegerField(default=0, db_column='premium_tokens_balance')
-    supplierlogopath = models.ImageField(upload_to='supplier_logos/', max_length=2000, blank=True, null=True, db_column='supplierlogopath')
+class SupplierManager(models.Model):
+    manager_id = models.AutoField(primary_key=True, db_column='manager_id')
+    supplier = models.ForeignKey(Supplier, on_delete=models.DO_NOTHING, db_column='supplierid')
+    supplier_user = models.ForeignKey(
+        SupplierUser, on_delete=models.DO_NOTHING, null=True, blank=True, db_column='supplier_user_id'
+    )
+    manager_name = models.CharField(max_length=100, db_column='manager_name')
+    manager_username = models.CharField(max_length=100, unique=True, db_column='manager_username')
+    manager_password = models.CharField(max_length=255, db_column='manager_password')
+    manager_phone = models.CharField(max_length=20, null=True, blank=True, db_column='manager_phone')
+    manager_area = models.CharField(max_length=100, null=True, blank=True, db_column='manager_area')
+    created_at = models.DateTimeField(null=True, blank=True, db_column='created_at')
 
     class Meta:
         managed = False
-        db_table = 'supplieruser'
-
-class Conversation(models.Model):
-    id = models.AutoField(primary_key=True)
-    company = models.ForeignKey(Company, models.DO_NOTHING, db_column='companyid')
-    enduser = models.ForeignKey(EndUser, models.DO_NOTHING, db_column='endsuerid', null=True, blank=True)
-    executive = models.ForeignKey('SupplierExecutive', models.DO_NOTHING, db_column='executiveid', null=True, blank=True)
-    supplier_user = models.ForeignKey(Supplieruser, models.DO_NOTHING, db_column='supplier_user_id', null=True, blank=True)
-    conversation_type = models.CharField(max_length=20, default='customer')
-    connection_status = models.CharField(max_length=20, default='none')
-    created_at = models.DateTimeField(auto_now_add=True)
-    updated_at = models.DateTimeField(auto_now=True)
-
-    class Meta:
-        managed = True
-        db_table = 'conversation' 
-
-class ChatMessage(models.Model):
-    id = models.AutoField(primary_key=True)
-    conversation = models.ForeignKey(Conversation, on_delete=models.CASCADE, related_name='messages')
-    sender_type = models.CharField(max_length=20) # 'company' or 'enduser'
-    text_content = models.TextField(blank=True, null=True)
-    audio_file = models.FileField(upload_to='chat_audio/', blank=True, null=True)
-    image_file = models.ImageField(upload_to='chat_images/', blank=True, null=True)
-    duration = models.IntegerField(blank=True, null=True, help_text="Duration in seconds")
-    waveform = models.TextField(blank=True, null=True, help_text="JSON list of waveform floats")
-    is_read = models.BooleanField(default=False)
-    timestamp = models.DateTimeField(auto_now_add=True)
-    order_status = models.CharField(max_length=20, default='pending')
-    commitment_coins_locked = models.IntegerField(default=0)
-    is_customer_confirmed = models.BooleanField(default=False)
-    is_coins_refunded = models.BooleanField(default=False)
-    pack_confirmed_at = models.DateTimeField(null=True, blank=True)
-    expires_at = models.DateTimeField(null=True, blank=True)
-    is_pack_confirmed = models.BooleanField(default=False)
-
-    class Meta:
-        managed = True
-        db_table = 'chat_message'
-
-class SupplierManager(models.Model):
-    manager_id = models.AutoField(primary_key=True)
-    supplier_user = models.ForeignKey(Supplieruser, on_delete=models.CASCADE, related_name='managers', db_column='supplier_user_id')
-    manager_name = models.CharField(max_length=100)
-    manager_username = models.CharField(max_length=100, unique=True)
-    manager_password = models.CharField(max_length=100)
-    manager_phone = models.CharField(max_length=20, blank=True, null=True)
-    manager_area = models.CharField(max_length=100, blank=True, null=True)
-    created_at = models.DateTimeField(auto_now_add=True)
-
-    class Meta:
-        managed = True
         db_table = 'supplier_manager'
 
+
 class SupplierExecutive(models.Model):
-    executiveid = models.AutoField(primary_key=True)
-    manager = models.ForeignKey(SupplierManager, on_delete=models.CASCADE, related_name='executives', db_column='manager_id')
-    supplier_user = models.ForeignKey(Supplieruser, on_delete=models.CASCADE, related_name='executives', db_column='supplier_user_id', null=True, blank=True)
-    executive_name = models.CharField(max_length=100)
-    executive_username = models.CharField(max_length=100, unique=True)
-    executive_password = models.CharField(max_length=100)
-    executive_phone = models.CharField(max_length=20, blank=True, null=True)
-    created_at = models.DateTimeField(auto_now_add=True)
+    executiveid = models.AutoField(primary_key=True, db_column='executiveid')
+    supplier = models.ForeignKey(Supplier, on_delete=models.DO_NOTHING, db_column='supplierid')
+    supplier_user = models.ForeignKey(
+        SupplierUser, on_delete=models.DO_NOTHING, null=True, blank=True, db_column='supplier_user_id'
+    )
+    manager = models.ForeignKey(
+        SupplierManager, on_delete=models.DO_NOTHING, null=True, blank=True, db_column='manager_id'
+    )
+    executive_name = models.CharField(max_length=100, db_column='executive_name')
+    executive_username = models.CharField(max_length=100, unique=True, db_column='executive_username')
+    executive_password = models.CharField(max_length=255, db_column='executive_password')
+    executive_phone = models.CharField(max_length=20, null=True, blank=True, db_column='executive_phone')
+    created_at = models.DateTimeField(null=True, blank=True, db_column='created_at')
 
     class Meta:
-        managed = True
+        managed = False
         db_table = 'supplier_executive'
 
-class ExecutiveAllocation(models.Model):
-    allocation_id = models.AutoField(primary_key=True)
-    executive = models.ForeignKey(SupplierExecutive, on_delete=models.CASCADE, related_name='allocations')
-    company = models.ForeignKey(Company, on_delete=models.CASCADE, related_name='executive_allocations')
-    allocated_at = models.DateTimeField(auto_now_add=True)
 
-    class Meta:
-        managed = True
-        db_table = 'executive_allocation'
-        unique_together = (('executive', 'company'),)
-
-class SupplierOrder(models.Model):
-    order_id = models.AutoField(primary_key=True)
+class Conversation(models.Model):
+    id = models.AutoField(primary_key=True, db_column='id')
     company = models.ForeignKey(Company, on_delete=models.DO_NOTHING, db_column='companyid')
-    supplier = models.ForeignKey(Supplier, on_delete=models.DO_NOTHING, db_column='supplierid')
-    executive = models.ForeignKey(SupplierExecutive, on_delete=models.SET_NULL, blank=True, null=True, related_name='orders_taken')
-    total_amount = models.DecimalField(max_digits=18, decimal_places=2, default=0)
-    status = models.CharField(max_length=50, default='Pending') # Pending, Approved, Delivered
-    gps_latitude = models.DecimalField(max_digits=10, decimal_places=7, blank=True, null=True)
-    gps_longitude = models.DecimalField(max_digits=10, decimal_places=7, blank=True, null=True)
-    created_at = models.DateTimeField(auto_now_add=True)
-
-    class Meta:
-        managed = True
-        db_table = 'supplier_order'
-
-class SupplierOrderItem(models.Model):
-    item_id = models.AutoField(primary_key=True)
-    order = models.ForeignKey(SupplierOrder, on_delete=models.CASCADE, related_name='items')
-    product = models.ForeignKey(Products, on_delete=models.SET_NULL, null=True, blank=True, db_column='productid')
-    supplier_product = models.ForeignKey('SupplierProduct', on_delete=models.SET_NULL, null=True, blank=True, db_column='supplierproductid')
-    supplier_catalog_product = models.ForeignKey('SupplierCatalogProduct', on_delete=models.SET_NULL, null=True, blank=True, db_column='supplier_catalog_product_id')
-    customer_product = models.ForeignKey('CustomerProduct', on_delete=models.SET_NULL, null=True, blank=True, db_column='customer_product_id')
-    quantity = models.IntegerField()
-    price_at_order = models.DecimalField(max_digits=18, decimal_places=2, default=0)
-
-    class Meta:
-        managed = True
-        db_table = 'supplier_order_item'
-
-class SupplierProduct(models.Model):
-    id = models.AutoField(primary_key=True)
-    company = models.ForeignKey(Company, on_delete=models.CASCADE, db_column='companyid', null=True, blank=True)
-    supplier = models.ForeignKey(Supplier, on_delete=models.CASCADE, db_column='supplierid', null=True, blank=True)
-    supplier_user = models.ForeignKey(Supplieruser, on_delete=models.CASCADE, db_column='supplier_user_id', null=True, blank=True, related_name='catalog_products')
-    product = models.ForeignKey(Products, on_delete=models.CASCADE, db_column='productid')
-    supplier_price = models.DecimalField(max_digits=18, decimal_places=2, help_text="Specific price offered by this supplier", null=True, blank=True)
-    custom_name = models.CharField(max_length=150, null=True, blank=True)
-    custom_category = models.ForeignKey(Productcategory, models.DO_NOTHING, db_column='custom_category_id', null=True, blank=True)
-    custom_unit = models.ForeignKey(Productunit, models.DO_NOTHING, db_column='custom_unit_id', null=True, blank=True)
-    custom_photopath = models.CharField(max_length=2000, null=True, blank=True)
-    is_active = models.BooleanField(default=True)
-    created_at = models.DateTimeField(auto_now_add=True)
-
-    class Meta:
-        managed = True
-        db_table = 'supplier_product'
-
-
-class SupplierCatalogProduct(models.Model):
-    """Table 2: Supplier's individual product table copied from Global Pool or other reference."""
-    supplier_product_id = models.AutoField(primary_key=True)
+    end_user = models.ForeignKey(
+        EndUser, on_delete=models.DO_NOTHING, null=True, blank=True, db_column='end_user_id'
+    )
+    supplier = models.ForeignKey(
+        Supplier, on_delete=models.DO_NOTHING, null=True, blank=True, db_column='supplierid'
+    )
     supplier_user = models.ForeignKey(
-        Supplieruser,
-        on_delete=models.CASCADE,
-        db_column='supplier_id',
-        related_name='supplier_catalog_products',
+        SupplierUser, on_delete=models.DO_NOTHING, null=True, blank=True, db_column='supplier_user_id'
     )
-    supplier_product_name = models.CharField(max_length=150)
-    reference_table_name = models.CharField(max_length=64, default='global_product')
-    reference_table_id = models.IntegerField(null=True, blank=True)
-    category = models.ForeignKey(
-        Productcategory,
-        models.DO_NOTHING,
-        db_column='category_id',
-        null=True,
-        blank=True,
+    executive = models.ForeignKey(
+        SupplierExecutive, on_delete=models.DO_NOTHING, null=True, blank=True, db_column='executiveid'
     )
-    unit = models.ForeignKey(
-        Productunit,
-        models.DO_NOTHING,
-        db_column='unit_id',
-        null=True,
-        blank=True,
-    )
-    productphotopath = models.CharField(max_length=2000, null=True, blank=True)
-    is_active = models.BooleanField(default=True)
-    created_at = models.DateTimeField(auto_now_add=True)
-    updated_at = models.DateTimeField(auto_now=True)
+    conversation_type = models.CharField(max_length=50, default='customer', db_column='conversation_type')
+    connection_status = models.CharField(max_length=20, default='none', db_column='connection_status')
+    trusted_customer = models.BooleanField(default=False, db_column='trusted_customer')
+    created_at = models.DateTimeField(auto_now_add=True, db_column='created_at')
+    updated_at = models.DateTimeField(auto_now=True, db_column='updated_at')
 
     class Meta:
-        managed = True
-        db_table = 'supplier_catalog_product'
+        managed = False
+        db_table = 'conversation'
 
 
-class CustomerSupplierMap(models.Model):
-    """Table 3: Customer (Company) <-> Supplier connection map."""
-    map_id = models.AutoField(primary_key=True)
-    supplier_user = models.ForeignKey(
-        Supplieruser,
-        on_delete=models.CASCADE,
-        db_column='supplier_id',
-        related_name='customer_maps',
+class ChatMessage(models.Model):
+    id = models.AutoField(primary_key=True, db_column='id')
+    conversation = models.ForeignKey(
+        Conversation, on_delete=models.CASCADE, related_name='messages', db_column='conversation_id'
     )
-    customer = models.ForeignKey(
-        Company,
-        on_delete=models.CASCADE,
-        db_column='customer_id',
-        related_name='supplier_maps',
-    )
-    status = models.CharField(max_length=20, default='accepted')
-    created_at = models.DateTimeField(auto_now_add=True)
-    updated_at = models.DateTimeField(auto_now=True)
+    sender_type = models.CharField(max_length=20, db_column='sender_type')
+    message_type = models.CharField(max_length=30, default='text', db_column='message_type')
+    text_content = models.TextField(null=True, blank=True, db_column='text_content')
+    audio_file = models.CharField(max_length=255, null=True, blank=True, db_column='audio_file')
+    image_file = models.CharField(max_length=255, null=True, blank=True, db_column='image_file')
+    duration = models.IntegerField(null=True, blank=True, db_column='duration')
+    waveform = models.TextField(null=True, blank=True, db_column='waveform')
+    is_read = models.BooleanField(default=False, db_column='is_read')
+    order_status = models.CharField(max_length=20, default='pending', db_column='order_status')
+    commitment_coins_locked = models.IntegerField(default=0, db_column='commitment_coins_locked')
+    is_customer_confirmed = models.BooleanField(default=False, db_column='is_customer_confirmed')
+    is_pack_confirmed = models.BooleanField(default=False, db_column='is_pack_confirmed')
+    is_coins_refunded = models.BooleanField(default=False, db_column='is_coins_refunded')
+    is_picked_up = models.BooleanField(default=False, db_column='is_picked_up')
+    pack_confirmed_at = models.DateTimeField(null=True, blank=True, db_column='pack_confirmed_at')
+    expires_at = models.DateTimeField(null=True, blank=True, db_column='expires_at')
+    timestamp = models.DateTimeField(auto_now_add=True, db_column='timestamp')
 
     class Meta:
-        managed = True
-        db_table = 'customer_supplier_map'
-        unique_together = (('supplier_user', 'customer'),)
+        managed = False
+        db_table = 'chat_message'
 
 
-class CustomerProduct(models.Model):
-    """Table 4: Customer (Company) catalog products imported via CustomerSupplierMap."""
-    customer_product_id = models.AutoField(primary_key=True)
-    customer_supplier_map = models.ForeignKey(
-        CustomerSupplierMap,
-        on_delete=models.CASCADE,
-        db_column='customer_supplier_map_id',
-        related_name='customer_products',
+class CustomerOrder(models.Model):
+    order_id = models.AutoField(primary_key=True, db_column='order_id')
+    company = models.ForeignKey(Company, on_delete=models.DO_NOTHING, db_column='companyid')
+    end_user = models.ForeignKey(EndUser, on_delete=models.DO_NOTHING, db_column='end_user_id')
+    conversation = models.ForeignKey(
+        Conversation, on_delete=models.DO_NOTHING, null=True, blank=True, db_column='conversation_id'
+    )
+    chat_message = models.ForeignKey(
+        ChatMessage, on_delete=models.DO_NOTHING, null=True, blank=True, db_column='chat_message_id'
+    )
+    order_status = models.CharField(max_length=30, default='pending', db_column='order_status')
+    note = models.CharField(max_length=500, null=True, blank=True, db_column='note')
+    commitment_coins_locked = models.IntegerField(default=0, db_column='commitment_coins_locked')
+    is_customer_confirmed = models.BooleanField(default=False, db_column='is_customer_confirmed')
+    is_pack_confirmed = models.BooleanField(default=False, db_column='is_pack_confirmed')
+    is_coins_refunded = models.BooleanField(default=False, db_column='is_coins_refunded')
+    pack_confirmed_at = models.DateTimeField(null=True, blank=True, db_column='pack_confirmed_at')
+    expires_at = models.DateTimeField(null=True, blank=True, db_column='expires_at')
+    created_at = models.DateTimeField(auto_now_add=True, db_column='created_at')
+    updated_at = models.DateTimeField(auto_now=True, db_column='updated_at')
+
+    class Meta:
+        managed = False
+        db_table = 'customer_order'
+
+
+class CustomerOrderItem(models.Model):
+    item_id = models.AutoField(primary_key=True, db_column='item_id')
+    order = models.ForeignKey(
+        CustomerOrder, on_delete=models.CASCADE, related_name='items', db_column='order_id'
+    )
+    product_mapping = models.ForeignKey(
+        ProductMapping, on_delete=models.DO_NOTHING, null=True, blank=True, db_column='product_map_id'
     )
     supplier_product = models.ForeignKey(
-        SupplierCatalogProduct,
-        on_delete=models.CASCADE,
-        db_column='supplier_product_id',
-        related_name='customer_links',
+        SupplierProducts, on_delete=models.DO_NOTHING, null=True, blank=True, db_column='supplier_product_id'
     )
-    is_active = models.BooleanField(default=True)
-    created_at = models.DateTimeField(auto_now_add=True)
+    global_product = models.ForeignKey(
+        GlobalProduct, on_delete=models.DO_NOTHING, null=True, blank=True, db_column='global_product_id'
+    )
+    product_name_snapshot = models.CharField(max_length=200, db_column='product_name_snapshot')
+    unit_name_snapshot = models.CharField(max_length=100, null=True, blank=True, db_column='unit_name_snapshot')
+    quantity = models.IntegerField(default=1, db_column='quantity')
 
     class Meta:
-        managed = True
-        db_table = 'customer_product'
-        unique_together = (('customer_supplier_map', 'supplier_product'),)
-        
+        managed = False
+        db_table = 'customer_order_item'
+
+
+class SupplierOrder(models.Model):
+    order_id = models.AutoField(primary_key=True, db_column='order_id')
+    company = models.ForeignKey(Company, on_delete=models.DO_NOTHING, db_column='companyid')
+    supplier = models.ForeignKey(Supplier, on_delete=models.DO_NOTHING, db_column='supplierid')
+    company_supplier_map = models.ForeignKey(
+        CompanySupplierMap, on_delete=models.DO_NOTHING, null=True, blank=True, db_column='company_supplier_map_id'
+    )
+    executive = models.ForeignKey(
+        SupplierExecutive, on_delete=models.DO_NOTHING, null=True, blank=True, db_column='executive_id'
+    )
+    conversation = models.ForeignKey(
+        Conversation, on_delete=models.DO_NOTHING, null=True, blank=True, db_column='conversation_id'
+    )
+    chat_message = models.ForeignKey(
+        ChatMessage, on_delete=models.DO_NOTHING, null=True, blank=True, db_column='chat_message_id'
+    )
+    status = models.CharField(max_length=50, default='Pending', db_column='status')
+    note = models.CharField(max_length=500, null=True, blank=True, db_column='note')
+    gps_latitude = models.DecimalField(max_digits=10, decimal_places=7, null=True, blank=True, db_column='gps_latitude')
+    gps_longitude = models.DecimalField(max_digits=10, decimal_places=7, null=True, blank=True, db_column='gps_longitude')
+    created_at = models.DateTimeField(auto_now_add=True, db_column='created_at')
+    updated_at = models.DateTimeField(auto_now=True, db_column='updated_at')
+
+    class Meta:
+        managed = False
+        db_table = 'supplier_order'
+
+
+class SupplierOrderItem(models.Model):
+    item_id = models.AutoField(primary_key=True, db_column='item_id')
+    order = models.ForeignKey(
+        SupplierOrder, on_delete=models.CASCADE, related_name='items', db_column='order_id'
+    )
+    product_mapping = models.ForeignKey(
+        ProductMapping, on_delete=models.DO_NOTHING, null=True, blank=True, db_column='product_map_id'
+    )
+    supplier_product = models.ForeignKey(
+        SupplierProducts, on_delete=models.DO_NOTHING, null=True, blank=True, db_column='supplier_product_id'
+    )
+    global_product = models.ForeignKey(
+        GlobalProduct, on_delete=models.DO_NOTHING, null=True, blank=True, db_column='global_product_id'
+    )
+    product_name_snapshot = models.CharField(max_length=200, db_column='product_name_snapshot')
+    unit_name_snapshot = models.CharField(max_length=100, null=True, blank=True, db_column='unit_name_snapshot')
+    quantity = models.IntegerField(default=1, db_column='quantity')
+
+    class Meta:
+        managed = False
+        db_table = 'supplier_order_item'
+
+
+class Customer(models.Model):
+    customerid = models.AutoField(primary_key=True, db_column='customerid')
+    customername = models.CharField(max_length=200, db_column='customername')
+    customerphonenumber = models.CharField(max_length=20, null=True, blank=True, db_column='customerphonenumber')
+    customeraddress = models.CharField(max_length=500, null=True, blank=True, db_column='customeraddress')
+    customeremail = models.CharField(max_length=200, null=True, blank=True, db_column='customeremail')
+    customercurrentbal = models.DecimalField(max_digits=18, decimal_places=2, null=True, blank=True, default=0, db_column='customercurrentbal')
+    customeropeningbal = models.DecimalField(max_digits=18, decimal_places=2, null=True, blank=True, default=0, db_column='customeropeningbal')
+    customerpincode = models.CharField(max_length=20, null=True, blank=True, db_column='customerpincode')
+    customergst = models.CharField(max_length=50, null=True, blank=True, db_column='customergst')
+    customerstate = models.CharField(max_length=100, null=True, blank=True, db_column='customerstate')
+    customerpanno = models.CharField(max_length=20, null=True, blank=True, db_column='customerpanno')
+    company = models.ForeignKey(Company, on_delete=models.CASCADE, db_column='companyid')
+
+    class Meta:
+        managed = False
+        db_table = 'customer'
+
+
+class CustomerBill(models.Model):
+    customerbillid = models.AutoField(primary_key=True, db_column='customerbillid')
+    customer = models.ForeignKey(Customer, on_delete=models.CASCADE, db_column='customerid')
+    customerbillno = models.CharField(max_length=100, db_column='customerbillno')
+    customerbilldate = models.DateField(db_column='customerbilldate')
+    customerbillamount = models.DecimalField(max_digits=18, decimal_places=2, default=0, db_column='customerbillamount')
+    customerbillduedate = models.DateField(null=True, blank=True, db_column='customerbillduedate')
+    paidamount = models.DecimalField(max_digits=18, decimal_places=2, null=True, blank=True, default=0, db_column='paidamount')
+    balance = models.DecimalField(max_digits=18, decimal_places=2, null=True, blank=True, default=0, db_column='balance')
+    narration = models.CharField(max_length=500, null=True, blank=True, db_column='narration')
+    customerbilltype = models.CharField(max_length=100, null=True, blank=True, db_column='customerbilltype')
+
+    class Meta:
+        managed = False
+        db_table = 'customerbill'
+
+
+class SupplierBill(models.Model):
+    supplierbillid = models.AutoField(primary_key=True, db_column='supplierbillid')
+    supplier = models.ForeignKey(Supplier, on_delete=models.CASCADE, db_column='supplierid')
+    company = models.ForeignKey(Company, on_delete=models.SET_NULL, null=True, blank=True, db_column='companyid')
+    company_supplier_map = models.ForeignKey(
+        CompanySupplierMap, on_delete=models.SET_NULL, null=True, blank=True, db_column='company_supplier_map_id'
+    )
+    supplierbillno = models.CharField(max_length=100, db_column='supplierbillno')
+    supplierbilldate = models.DateField(db_column='supplierbilldate')
+    supplierbillamount = models.DecimalField(max_digits=18, decimal_places=2, default=0, db_column='supplierbillamount')
+    supplierbillduedate = models.DateField(null=True, blank=True, db_column='supplierbillduedate')
+    paidamount = models.DecimalField(max_digits=18, decimal_places=2, null=True, blank=True, default=0, db_column='paidamount')
+    balance = models.DecimalField(max_digits=18, decimal_places=2, null=True, blank=True, default=0, db_column='balance')
+    narration = models.CharField(max_length=500, null=True, blank=True, db_column='narration')
+    supplierbilltype = models.CharField(max_length=100, null=True, blank=True, db_column='supplierbilltype')
+
+    class Meta:
+        managed = False
+        db_table = 'supplierbill'
+
+
+class PendingSupplierBill(models.Model):
+    id = models.AutoField(primary_key=True, db_column='id')
+    supplier_user = models.ForeignKey(
+        SupplierUser, on_delete=models.CASCADE, related_name='pending_excel_bills', db_column='supplier_user_id'
+    )
+    supplier = models.ForeignKey(
+        Supplier, on_delete=models.SET_NULL, null=True, blank=True, db_column='supplierid'
+    )
+    customer_gst = models.CharField(max_length=50, db_column='customer_gst')
+    customer_name = models.CharField(max_length=200, default='', blank=True, db_column='customer_name')
+    bill_no = models.CharField(max_length=100, db_column='bill_no')
+    bill_date = models.DateField(db_column='bill_date')
+    due_date = models.DateField(null=True, blank=True, db_column='due_date')
+    bill_amount = models.DecimalField(max_digits=18, decimal_places=2, db_column='bill_amount')
+    paid_amount = models.DecimalField(max_digits=18, decimal_places=2, default=0, db_column='paid_amount')
+    balance = models.DecimalField(max_digits=18, decimal_places=2, default=0, db_column='balance')
+    bill_type = models.CharField(max_length=100, default='Purchase', db_column='bill_type')
+    narration = models.CharField(max_length=500, default='', blank=True, db_column='narration')
+    status = models.CharField(max_length=20, default='pending', db_column='status')
+    mapped_company = models.ForeignKey(
+        Company, on_delete=models.SET_NULL, null=True, blank=True, related_name='mapped_excel_bills', db_column='mapped_company_id'
+    )
+    mapped_at = models.DateTimeField(null=True, blank=True, db_column='mapped_at')
+    created_at = models.DateTimeField(auto_now_add=True, db_column='created_at')
+    updated_at = models.DateTimeField(auto_now=True, db_column='updated_at')
+
+    class Meta:
+        managed = False
+        db_table = 'supplier_excel_pending_bills'
+
+
 class Commitment(models.Model):
-    commitment_id = models.AutoField(primary_key=True)
-    bill_no = models.CharField(max_length=100, db_index=True)
+    commitment_id = models.AutoField(primary_key=True, db_column='commitment_id')
+    bill_no = models.CharField(max_length=100, db_column='bill_no')
     bill_id = models.IntegerField(null=True, blank=True, db_column='supplierbillid')
-    company_id = models.IntegerField(null=True, blank=True)
-    supplier_id = models.IntegerField(null=True, blank=True)
-    previous_due_date = models.CharField(max_length=50, blank=True, default='')
-    new_due_date = models.CharField(max_length=50, blank=True, default='')
-    bill_due_date = models.DateField(null=True, blank=True)
-    extension_days = models.IntegerField(default=0)
-    narration = models.CharField(max_length=500, blank=True, null=True)
-    created_at = models.DateTimeField(auto_now_add=True)
-    updated_at = models.DateTimeField(auto_now=True)
+    company_id = models.IntegerField(null=True, blank=True, db_column='company_id')
+    supplier_id = models.IntegerField(null=True, blank=True, db_column='supplier_id')
+    previous_due_date = models.CharField(max_length=50, blank=True, default='', db_column='previous_due_date')
+    new_due_date = models.CharField(max_length=50, blank=True, default='', db_column='new_due_date')
+    bill_due_date = models.DateField(null=True, blank=True, db_column='bill_due_date')
+    extension_days = models.IntegerField(default=0, db_column='extension_days')
+    narration = models.CharField(max_length=500, null=True, blank=True, db_column='narration')
+    created_at = models.DateTimeField(auto_now_add=True, db_column='created_at')
+    updated_at = models.DateTimeField(auto_now=True, db_column='updated_at')
 
     class Meta:
+        managed = False
         db_table = 'commitment'
-        managed = True
 
 
-class DeviceFCMToken(models.Model):
-    id = models.AutoField(primary_key=True)
-    user_id = models.IntegerField()
-    user_type = models.CharField(max_length=50)
-    fcm_token = models.CharField(max_length=500)
-    updated_at = models.DateTimeField(auto_now=True)
+class DueDateExtensionOtp(models.Model):
+    id = models.AutoField(primary_key=True, db_column='id')
+    company_id = models.IntegerField(db_column='company_id')
+    supplier_id = models.IntegerField(db_column='supplier_id')
+    bill_id = models.IntegerField(db_column='bill_id')
+    bill_no = models.CharField(max_length=100, db_column='bill_no')
+    otp_code = models.CharField(max_length=6, db_column='otp_code')
+    new_due_date = models.DateField(db_column='new_due_date')
+    extension_days = models.IntegerField(db_column='extension_days')
+    token_cost = models.IntegerField(db_column='token_cost')
+    created_at = models.DateTimeField(auto_now_add=True, db_column='created_at')
+    expires_at = models.DateTimeField(db_column='expires_at')
+    is_used = models.BooleanField(default=False, db_column='is_used')
 
     class Meta:
-        managed = True
-        db_table = 'device_fcm_token'
-        unique_together = (('user_id', 'user_type'),)
+        managed = False
+        db_table = 'due_date_extension_otp'
 
 
 class CoinTransaction(models.Model):
-    transaction_id = models.AutoField(primary_key=True)
-    end_user = models.ForeignKey(EndUser, on_delete=models.CASCADE, related_name='coin_transactions', db_column='endsuerid')
-    amount = models.IntegerField()
-    transaction_type = models.CharField(max_length=50) # 'welcome_bonus', 'order_lock', 'order_refund', 'forfeited'
-    reference_order_id = models.IntegerField(null=True, blank=True)
-    note = models.CharField(max_length=255, blank=True, null=True)
-    created_at = models.DateTimeField(auto_now_add=True)
+    transaction_id = models.AutoField(primary_key=True, db_column='transaction_id')
+    end_user = models.ForeignKey(
+        EndUser, on_delete=models.CASCADE, related_name='coin_transactions', db_column='end_user_id'
+    )
+    amount = models.IntegerField(db_column='amount')
+    transaction_type = models.CharField(max_length=50, db_column='transaction_type')
+    reference_order_id = models.IntegerField(null=True, blank=True, db_column='reference_order_id')
+    note = models.CharField(max_length=255, null=True, blank=True, db_column='note')
+    created_at = models.DateTimeField(auto_now_add=True, db_column='created_at')
 
     class Meta:
         managed = False
@@ -451,59 +528,50 @@ class CoinTransaction(models.Model):
 
 
 class PremiumTokenTransaction(models.Model):
-    id = models.AutoField(primary_key=True)
-    company = models.ForeignKey(Company, on_delete=models.SET_NULL, null=True, blank=True, db_column='company_id', related_name='premium_token_transactions')
-    supplier = models.ForeignKey(Supplier, on_delete=models.SET_NULL, null=True, blank=True, db_column='supplier_id', related_name='premium_token_transactions')
-    supplier_user_id = models.IntegerField(null=True, blank=True)
-    bill_no = models.CharField(max_length=100, null=True, blank=True, db_index=True)
-    bill_id = models.IntegerField(null=True, blank=True)
-    amount = models.IntegerField()
-    transaction_type = models.CharField(max_length=50, default='due_date_extension')
-    company_balance_after = models.IntegerField(null=True, blank=True)
-    supplier_balance_after = models.IntegerField(null=True, blank=True)
-    extension_days = models.IntegerField(null=True, blank=True)
-    executive_id = models.IntegerField(null=True, blank=True)
-    note = models.CharField(max_length=255, null=True, blank=True)
-    created_at = models.DateTimeField(auto_now_add=True)
+    id = models.AutoField(primary_key=True, db_column='id')
+    company = models.ForeignKey(
+        Company, on_delete=models.SET_NULL, null=True, blank=True, related_name='premium_token_transactions', db_column='companyid'
+    )
+    supplier = models.ForeignKey(
+        Supplier, on_delete=models.SET_NULL, null=True, blank=True, related_name='premium_token_transactions', db_column='supplierid'
+    )
+    supplier_user = models.ForeignKey(
+        SupplierUser, on_delete=models.SET_NULL, null=True, blank=True, db_column='supplier_user_id'
+    )
+    bill_no = models.CharField(max_length=100, null=True, blank=True, db_column='bill_no')
+    bill_id = models.IntegerField(null=True, blank=True, db_column='bill_id')
+    amount = models.IntegerField(db_column='amount')
+    transaction_type = models.CharField(max_length=50, default='due_date_extension', db_column='transaction_type')
+    company_balance_after = models.IntegerField(null=True, blank=True, db_column='company_balance_after')
+    supplier_balance_after = models.IntegerField(null=True, blank=True, db_column='supplier_balance_after')
+    extension_days = models.IntegerField(null=True, blank=True, db_column='extension_days')
+    executive_id = models.IntegerField(null=True, blank=True, db_column='executive_id')
+    note = models.CharField(max_length=255, null=True, blank=True, db_column='note')
+    created_at = models.DateTimeField(auto_now_add=True, db_column='created_at')
 
     class Meta:
         managed = False
         db_table = 'premium_token_transaction'
 
 
-class PendingSupplierBill(models.Model):
-    """Staging rows from supplier Excel uploads whose customer GSTIN has not matched a company yet."""
-    id = models.AutoField(primary_key=True)
-    supplier_user = models.ForeignKey(
-        Supplieruser,
-        on_delete=models.CASCADE,
-        db_column='supplier_user_id',
-        related_name='pending_excel_bills',
-    )
-    customer_gst = models.CharField(max_length=50, db_index=True)
-    customer_name = models.CharField(max_length=200, blank=True, default='')
-    bill_no = models.CharField(max_length=100)
-    bill_date = models.DateField()
-    due_date = models.DateField(null=True, blank=True)
-    bill_amount = models.DecimalField(max_digits=18, decimal_places=2)
-    paid_amount = models.DecimalField(max_digits=18, decimal_places=2, default=0)
-    balance = models.DecimalField(max_digits=18, decimal_places=2, default=0)
-    bill_type = models.CharField(max_length=100, default='Purchase')
-    narration = models.CharField(max_length=500, blank=True, default='')
-    status = models.CharField(max_length=20, default='pending')  # 'pending', 'mapped'
-    mapped_company = models.ForeignKey(
-        Company,
-        on_delete=models.SET_NULL,
-        null=True,
-        blank=True,
-        db_column='mapped_company_id',
-        related_name='mapped_excel_bills',
-    )
-    mapped_at = models.DateTimeField(null=True, blank=True)
-    created_at = models.DateTimeField(auto_now_add=True)
-    updated_at = models.DateTimeField(auto_now=True)
+class ExecutiveAllocation(models.Model):
+    allocation_id = models.AutoField(primary_key=True, db_column='allocation_id')
+    company = models.ForeignKey(Company, on_delete=models.CASCADE, related_name='executive_allocations', db_column='companyid')
+    executive = models.ForeignKey(SupplierExecutive, on_delete=models.CASCADE, related_name='allocations', db_column='executiveid')
+    allocated_at = models.DateTimeField(auto_now_add=True, db_column='allocated_at')
 
     class Meta:
-        managed = True
-        db_table = 'supplier_excel_pending_bills'
-        unique_together = (('supplier_user', 'customer_gst', 'bill_no'),)
+        managed = False
+        db_table = 'executive_allocation'
+
+
+class DeviceFCMToken(models.Model):
+    id = models.AutoField(primary_key=True, db_column='id')
+    user_id = models.IntegerField(db_column='user_id')
+    user_type = models.CharField(max_length=50, db_column='user_type')
+    fcm_token = models.CharField(max_length=500, db_column='fcm_token')
+    updated_at = models.DateTimeField(auto_now=True, db_column='updated_at')
+
+    class Meta:
+        managed = False
+        db_table = 'device_fcm_token'

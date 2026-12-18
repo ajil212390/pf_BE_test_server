@@ -17,15 +17,15 @@ import dj_database_url
 from django.core.exceptions import ImproperlyConfigured
 from django.core.management.utils import get_random_secret_key
 
-# Load .env file automatically if it exists (for local dev and VPS)
-try:
-    from dotenv import load_dotenv
-    load_dotenv()
-except ImportError:
-    pass  # python-dotenv not installed — rely on OS environment vars
-
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
+
+# Load .env file automatically from this project root if it exists
+try:
+    from dotenv import load_dotenv
+    load_dotenv(BASE_DIR / '.env')
+except ImportError:
+    pass  # python-dotenv not installed — rely on OS environment vars
 
 
 # Quick-start development settings - unsuitable for production
@@ -55,6 +55,11 @@ if IS_PRODUCTION:
 else:
     DEBUG = os.environ.get('DEBUG', 'True').strip().lower() in {'1', 'true', 'yes'}
     ALLOWED_HOSTS = ['*']
+    CSRF_TRUSTED_ORIGINS = [
+        'https://*.devtunnels.ms',
+        'http://localhost:8000',
+        'http://127.0.0.1:8000',
+    ]
 USE_X_FORWARDED_HOST = True
 SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
 # Set SECURE_SSL_REDIRECT=True in .env only AFTER you have SSL (HTTPS) configured.
@@ -120,7 +125,7 @@ WSGI_APPLICATION = 'catalog_project.wsgi.application'
 DATABASES = {
     'default': {
         'ENGINE': 'django.db.backends.mysql',
-        'NAME': 'mydb',
+        'NAME': 'pftestserver_db',
         'USER': 'root',
         'PASSWORD': 'root',
         'HOST': '127.0.0.1',

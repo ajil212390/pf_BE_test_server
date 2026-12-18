@@ -1,4 +1,5 @@
 import os
+import re
 import sys
 import time
 import threading
@@ -14,12 +15,14 @@ except ImportError:
     exceptions = None
     FIREBASE_AVAILABLE = False
 
-from .models import DeviceFCMToken, Conversation, Users, EndUser, SupplierExecutive, Supplier, Company
+from .models import (
+    CompanyUser,
+    DeviceFCMToken,
+    SupplierUser,
+)
 
 # ---------------------------------------------------------------------------
-# Firebase Admin — initialise once at import time
-# FIX #23: if key file missing, set FIREBASE_AVAILABLE=False so sends fail
-#          loudly (logged) instead of silently.
+# Firebase Admin - initialise once at import time
 # ---------------------------------------------------------------------------
 KEY_PATHS = [
     os.path.join(os.path.dirname(__file__), 'serviceAccountKey.json'),
@@ -50,9 +53,7 @@ if FIREBASE_AVAILABLE and not firebase_admin._apps:
             FIREBASE_AVAILABLE = False
             print(f'[FCM] ERROR: serviceAccountKey.json not found and embedded credentials failed: {_e}')
 
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
+
 def _safe_log(msg):
     try:
         sys.stdout.buffer.write((str(msg) + '\n').encode('utf-8'))
@@ -76,64 +77,41 @@ def get_recipient_tokens(user_id, user_type):
         if u_type == 'company':
             target_types = ['company', 'user']
             company_user_ids = list(
-                Users.objects.filter(companyid=int(user_id)).values_list('userid', flat=True)
+                CompanyUser.objects.filter(company_id=int(user_id)).values_list('company_user_id', flat=True)
             )
             u_ids.extend(company_user_ids)
-            usr = Users.objects.filter(userid=int(user_id)).first()
-            if usr and usr.companyid_id:
-                u_ids.append(usr.companyid_id)
+            cu = CompanyUser.objects.filter(company_user_id=int(user_id)).first()
+            if cu and cu.company_id:
+                u_ids.append(cu.company_id)
 
-        elif u_type == 'supplier':
-            # FIX #24: include 'supplieruser' type so supplier app tokens are found
+        elif u_type in ('supplier', 'supplieruser', 'supplier_user'):
             target_types = ['supplier', 'supplieruser', 'user']
-            from .models import Supplieruser
             sup_user_ids = list(
-                Supplieruser.objects.filter(supplierid=int(user_id)).values_list('supplieruserid', flat=True)
+                SupplierUser.objects.filter(supplier_id=int(user_id)).values_list('supplier_user_id', flat=True)
             )
             u_ids.extend(sup_user_ids)
-            su = Supplieruser.objects.filter(supplieruserid=int(user_id)).first()
-            if su and su.supplierid_id:
-                u_ids.append(su.supplierid_id)
+            su = SupplierUser.objects.filter(supplier_user_id=int(user_id)).first()
+            if su and su.supplier_id:
+                u_ids.append(su.supplier_id)
 
         elif u_type in ('enduser', 'customer', 'end_user'):
             target_types = ['enduser', 'customer', 'end_user', 'user']
 
-        tokens = list(DeviceFCMToken.objects.filter(
-            user_id__in=list(set(u_ids)),
-            user_type__in=target_types,
-        ).values_list('fcm_token', flat=True))
-
-        # FIX #10: only return tokens that look like real FCM tokens (>50 chars)
-        valid = list(set(t.strip() for t in tokens if t and len(t.strip()) > 50))
-        return valid
+        tokens = list(
+            DeviceFCMToken.objects.filter(
+                user_id__in=list(set(u_ids)),
+                user_type__in=target_types,
+            ).values_list('fcm_token', flat=True)
+        )
+        return list(set(t.strip() for t in tokens if t and len(t.strip()) > 50))
     except Exception as e:
         _safe_log(f'[FCM] Error fetching tokens for {user_type} #{user_id}: {e}')
         return []
 
 
-# ---------------------------------------------------------------------------
-# Core send — DATA-ONLY message
-#
-# FIX #8  — removed notification= block entirely.
-#            When BOTH notification + data are sent, Android system shows the
-#            FCM notification automatically AND the Flutter background handler
-#            fires only when message.notification == null — so with both present
-#            the background handler never fires and OEM-killed apps show nothing.
-#            Data-only forces Flutter's _firebaseMessagingBackgroundHandler to
-#            build and show the local notification via the correct channel.
-#
-# FIX #9  — removed deprecated click_action='FLUTTER_NOTIFICATION_CLICK'.
-#            Routing is handled by onMessageOpenedApp / getInitialMessage via
-#            the data payload.
-#
-# FIX #17 — added apns-priority:10 and apns-push-type:alert headers for
-#            immediate delivery on iOS.
-#
-# FIX #14 — structured latency logging: token, title, latency_ms, message_id.
-# ---------------------------------------------------------------------------
 def send_push(fcm_token, title, body, data=None):
     if not FIREBASE_AVAILABLE:
-        _safe_log('[FCM] send_push skipped — Firebase not initialized.')
+        _safe_log('[FCM] send_push skipped - Firebase not initialized.')
         return None
     token_str = str(fcm_token or '').strip()
     if len(token_str) < 50:
@@ -142,9 +120,7 @@ def send_push(fcm_token, title, body, data=None):
     t0 = time.time()
     token_preview = token_str[:20]
     try:
-        # Build data payload — FCM requires all values to be strings
         data_payload = {k: str(v) for k, v in (data or {}).items() if v is not None}
-        # Always embed title/body in data so Flutter background handler can build notif
         data_payload['title'] = str(title or '')
         data_payload['body'] = str(body or '')
 
@@ -199,7 +175,7 @@ def send_push(fcm_token, title, body, data=None):
             err_msg = str(e).lower()
             if any(k in err_msg for k in ('not-registered', 'notregistered', 'invalid-registration-token')):
                 _safe_log(
-                    f'[FCM] Token {token_preview}... expired/invalid — removing from DB. '
+                    f'[FCM] Token {token_preview}... expired/invalid - removing from DB. '
                     f'latency={latency_ms}ms'
                 )
                 try:
@@ -216,19 +192,11 @@ def send_push(fcm_token, title, body, data=None):
         return None
 
 
-# ---------------------------------------------------------------------------
-# FIX #1 + #4: send_push_to_user is now fire-and-forget.
-#
-# The Django view calls send_push_to_user() and returns the HTTP response
-# immediately. A daemon thread fetches tokens and sends to all concurrently.
-# This unblocks Gunicorn workers even if FCM is slow/down.
-# ---------------------------------------------------------------------------
 def _do_send_push_to_user(user_id, user_type, title, body, data):
-    """Background worker: fetch tokens and send to each concurrently."""
     try:
         tokens = get_recipient_tokens(user_id, user_type)
         if not tokens:
-            _safe_log(f'[FCM] No tokens for {user_type} #{user_id} — title="{title}"')
+            _safe_log(f'[FCM] No tokens for {user_type} #{user_id} - title="{title}"')
             return
         _safe_log(f'[FCM] Dispatching to {len(tokens)} token(s) for {user_type} #{user_id}')
         sub_threads = []
@@ -243,10 +211,6 @@ def _do_send_push_to_user(user_id, user_type, title, body, data):
 
 
 def send_push_to_user(user_id, user_type, title, body, data=None):
-    """
-    Fire-and-forget push notification sender.
-    Returns immediately; actual FCM I/O runs in a daemon thread.
-    """
     t = threading.Thread(
         target=_do_send_push_to_user,
         args=(user_id, user_type, title, body, data),
@@ -255,16 +219,31 @@ def send_push_to_user(user_id, user_type, title, body, data=None):
     t.start()
 
 
-# ===========================================================================
-# 1. CHAT MESSAGE NOTIFICATION (TEXT, VOICE, IMAGE)
-# Format: Title = Sender Name (TOP), Body = Message content (BELOW)
-# ===========================================================================
+def _company_name(conversation):
+    return (conversation.company.company_name if conversation and conversation.company else '') or 'Store'
+
+
+def _enduser_name(conversation):
+    return (conversation.end_user.end_user_name if conversation and conversation.end_user else '') or 'Customer'
+
+
+def _supplier_name(conversation):
+    if not conversation:
+        return 'Supplier'
+    if getattr(conversation, 'supplier', None) and conversation.supplier.supplier_name:
+        return conversation.supplier.supplier_name
+    if getattr(conversation, 'supplier_user', None) and conversation.supplier_user.supplier_user_name:
+        return conversation.supplier_user.supplier_user_name
+    if getattr(conversation, 'executive', None) and conversation.executive.executive_name:
+        return conversation.executive.executive_name
+    return 'Supplier'
+
+
 def notify_chat_message(conversation, sender_type, text_content=None, has_audio=False, has_image=False):
     try:
         if not conversation:
             return
 
-        import re
         preview = (text_content or '').strip()
         if preview.startswith('[reply:'):
             parts = preview.split('\n', 1)
@@ -296,103 +275,120 @@ def notify_chat_message(conversation, sender_type, text_content=None, has_audio=
             'type': msg_type,
             'conversation_id': str(conversation.id),
             'company_id': str(conversation.company_id or ''),
-            'enduser_id': str(conversation.enduser_id or '') if conversation.enduser_id else '',
+            'enduser_id': str(conversation.end_user_id or '') if conversation.end_user_id else '',
             'executive_id': str(conversation.executive_id or '') if conversation.executive_id else '',
-            'supplier_user_id': str(conversation.supplier_user_id or '') if getattr(conversation, 'supplier_user_id', None) else '',
+            'supplier_id': str(conversation.supplier_id or '') if conversation.supplier_id else '',
+            'supplier_user_id': str(conversation.supplier_user_id or '') if conversation.supplier_user_id else '',
             'sender_type': str(sender_type),
             'is_voice': 'true' if has_audio else 'false',
-            'is_image': 'true' if has_image else 'false',
-            'is_bill': 'false',
-            'text_content': preview,
+            'has_image': 'true' if has_image else 'false',
         }
 
-        if sender_type == 'company':
-            sender_name = conversation.company.companyname if conversation.company else 'Store'
-            title = sender_name
+        s_type = str(sender_type).strip().lower()
+        if s_type == 'company':
+            sender_name = _company_name(conversation)
             base_data.update({'sender_name': sender_name, 'title_name': sender_name})
-            if (conversation.conversation_type == 'executive' or conversation.executive_id) and conversation.executive_id:
-                send_push_to_user(conversation.executive_id, 'executive', title, body, base_data)
-            elif getattr(conversation, 'supplier_user_id', None):
-                send_push_to_user(conversation.supplier_user_id, 'supplier', title, body, base_data)
-            elif conversation.enduser_id:
-                send_push_to_user(conversation.enduser_id, 'enduser', title, body, base_data)
+            if conversation.executive_id:
+                send_push_to_user(conversation.executive_id, 'executive', sender_name, body, base_data)
+            elif conversation.supplier_id or conversation.supplier_user_id:
+                target_sup = conversation.supplier_id or conversation.supplier_user_id
+                send_push_to_user(target_sup, 'supplier', sender_name, body, base_data)
+            elif conversation.end_user_id:
+                send_push_to_user(conversation.end_user_id, 'enduser', sender_name, body, base_data)
 
-        elif sender_type == 'enduser':
-            sender_name = conversation.enduser.endusername if conversation.enduser else 'Customer'
-            title = sender_name
-            base_data.update({'sender_name': sender_name, 'title_name': sender_name})
-            if conversation.company_id:
-                send_push_to_user(conversation.company_id, 'company', title, body, base_data)
-
-        elif sender_type == 'executive':
-            sender_name = conversation.executive.executive_name if conversation.executive else 'Executive'
-            title = sender_name
+        elif s_type in ('enduser', 'customer', 'end_user'):
+            sender_name = _enduser_name(conversation)
             base_data.update({'sender_name': sender_name, 'title_name': sender_name})
             if conversation.company_id:
-                send_push_to_user(conversation.company_id, 'company', title, body, base_data)
+                send_push_to_user(conversation.company_id, 'company', sender_name, body, base_data)
 
-        elif sender_type in ('supplier', 'manager'):
+        elif s_type == 'executive':
             sender_name = (
-                conversation.supplier_user.suppliername
-                if getattr(conversation, 'supplier_user', None) and conversation.supplier_user.suppliername
-                else (conversation.executive.executive_name if conversation.executive else 'Supplier')
+                conversation.executive.executive_name if conversation.executive else 'Executive'
             )
-            title = sender_name
             base_data.update({'sender_name': sender_name, 'title_name': sender_name})
             if conversation.company_id:
-                send_push_to_user(conversation.company_id, 'company', title, body, base_data)
+                send_push_to_user(conversation.company_id, 'company', sender_name, body, base_data)
+
+        elif s_type in ('supplier', 'manager'):
+            sender_name = _supplier_name(conversation)
+            base_data.update({'sender_name': sender_name, 'title_name': sender_name})
+            if conversation.company_id:
+                send_push_to_user(conversation.company_id, 'company', sender_name, body, base_data)
 
     except Exception as e:
         _safe_log(f'[FCM] notify_chat_message error: {e}')
 
 
-# ===========================================================================
-# 2. NEW ORDER NOTIFICATION
-# ===========================================================================
-def notify_new_order(conversation, cart_summary):
+def notify_new_order(conversation, cart_summary=''):
     try:
+        if not conversation:
+            return
         if conversation.executive_id:
-            company_name = conversation.company.companyname if conversation.company else 'Store'
+            company_name = _company_name(conversation)
             order_data = {
                 'type': 'order',
                 'conversation_id': str(conversation.id),
-                'company_id': str(conversation.company_id),
+                'company_id': str(conversation.company_id or ''),
                 'executive_id': str(conversation.executive_id),
                 'sender_name': company_name,
                 'title_name': company_name,
                 'sender_type': 'company',
             }
             send_push_to_user(
-                conversation.executive_id, 'executive',
-                company_name, 'Placed a new order\nTap to view details and accept.',
+                conversation.executive_id,
+                'executive',
+                company_name,
+                'Placed a new order\nTap to view details and accept.',
+                order_data,
+            )
+            return
+
+        if conversation.supplier_id or conversation.supplier_user_id:
+            company_name = _company_name(conversation)
+            target_sup = conversation.supplier_id or conversation.supplier_user_id
+            order_data = {
+                'type': 'order',
+                'conversation_id': str(conversation.id),
+                'company_id': str(conversation.company_id or ''),
+                'supplier_id': str(conversation.supplier_id or ''),
+                'supplier_user_id': str(conversation.supplier_user_id or ''),
+                'sender_name': company_name,
+                'title_name': company_name,
+                'sender_type': 'company',
+            }
+            send_push_to_user(
+                target_sup,
+                'supplier',
+                company_name,
+                'Placed a new order\nTap to view details and accept.',
                 order_data,
             )
             return
 
         if not conversation.company_id:
             return
-        buyer_name = conversation.enduser.endusername if conversation.enduser else 'Customer'
+        buyer_name = _enduser_name(conversation)
         order_data = {
             'type': 'order',
             'conversation_id': str(conversation.id),
             'company_id': str(conversation.company_id),
-            'enduser_id': str(conversation.enduser_id or ''),
+            'enduser_id': str(conversation.end_user_id or ''),
             'sender_name': buyer_name,
             'title_name': buyer_name,
             'sender_type': 'enduser',
         }
         send_push_to_user(
-            conversation.company_id, 'company',
-            buyer_name, 'Placed a new order\nTap to view details and accept.',
+            conversation.company_id,
+            'company',
+            buyer_name,
+            'Placed a new order\nTap to view details and accept.',
             order_data,
         )
     except Exception as e:
         _safe_log(f'[FCM] notify_new_order error: {e}')
 
 
-# ===========================================================================
-# 3. ORDER STATUS NOTIFICATION
-# ===========================================================================
 def notify_order_status(conversation, status_val):
     try:
         if not conversation:
@@ -423,113 +419,114 @@ def notify_order_status(conversation, status_val):
                 send_push_to_user(conversation.company_id, 'company', exec_name, body, status_data)
             return
 
-        if not conversation.enduser_id:
+        if not conversation.end_user_id:
             return
-        company_name = conversation.company.companyname if conversation.company else 'Store'
+        company_name = _company_name(conversation)
         status_data = {
             'type': notif_type,
             'conversation_id': str(conversation.id),
             'company_id': str(conversation.company_id or ''),
-            'enduser_id': str(conversation.enduser_id),
+            'enduser_id': str(conversation.end_user_id),
             'sender_type': 'company',
             'sender_name': company_name,
             'title_name': company_name,
             'order_status': status_clean,
         }
-        send_push_to_user(conversation.enduser_id, 'enduser', company_name, body, status_data)
+        send_push_to_user(conversation.end_user_id, 'enduser', company_name, body, status_data)
     except Exception as e:
         _safe_log(f'[FCM] notify_order_status error: {e}')
 
 
-# ===========================================================================
-# 4. BILL / INVOICE NOTIFICATION
-# ===========================================================================
 def notify_bill_sent(conversation, text_content=None, sender_type='company'):
     try:
         if not conversation:
             return
-        import re
         raw_text = str(text_content or '')
         amt_match = re.search(r'([0-9]+(?:\.[0-9]+)?)', raw_text)
         amt_str = amt_match.group(1) if amt_match else ''
         body = (
             f'Order Accepted & Bill Sent: {amt_str} Tokens\nLock with tokens to confirm pickup.'
-            if amt_str else
-            'Order Accepted & Bill Ready\nLock with tokens to confirm pickup.'
+            if amt_str
+            else 'Order Accepted & Bill Ready\nLock with tokens to confirm pickup.'
         )
 
         if sender_type == 'company':
-            company_name = conversation.company.companyname if conversation.company else 'Store'
-            title = company_name
+            company_name = _company_name(conversation)
             bill_data = {
-                'type': 'bill', 'is_bill': 'true',
+                'type': 'bill',
+                'is_bill': 'true',
                 'conversation_id': str(conversation.id),
                 'company_id': str(conversation.company_id or ''),
-                'enduser_id': str(conversation.enduser_id or '') if conversation.enduser_id else '',
+                'enduser_id': str(conversation.end_user_id or '') if conversation.end_user_id else '',
                 'executive_id': str(conversation.executive_id or '') if conversation.executive_id else '',
-                'sender_type': 'company', 'sender_name': company_name, 'title_name': company_name,
+                'sender_type': 'company',
+                'sender_name': company_name,
+                'title_name': company_name,
                 'text_content': text_content or '',
-                'amount': amt_str,  # Fix A: Flutter reads data['amount'] to show token amount
+                'amount': amt_str,
             }
             if conversation.executive_id:
-                send_push_to_user(conversation.executive_id, 'executive', title, body, bill_data)
-            elif conversation.enduser_id:
-                send_push_to_user(conversation.enduser_id, 'enduser', title, body, bill_data)
+                send_push_to_user(conversation.executive_id, 'executive', company_name, body, bill_data)
+            elif conversation.end_user_id:
+                send_push_to_user(conversation.end_user_id, 'enduser', company_name, body, bill_data)
         else:
-            sender_name = conversation.executive.executive_name if conversation.executive else 'Supplier'
-            title = sender_name
+            sender_name = _supplier_name(conversation)
             bill_data = {
-                'type': 'bill', 'is_bill': 'true',
+                'type': 'bill',
+                'is_bill': 'true',
                 'conversation_id': str(conversation.id),
                 'company_id': str(conversation.company_id or ''),
-                'sender_type': str(sender_type), 'sender_name': sender_name, 'title_name': sender_name,
+                'sender_type': str(sender_type),
+                'sender_name': sender_name,
+                'title_name': sender_name,
                 'text_content': text_content or '',
-                'amount': amt_str,  # Fix A: Flutter reads data['amount'] to show token amount
+                'amount': amt_str,
             }
             if conversation.company_id:
-                send_push_to_user(conversation.company_id, 'company', title, body, bill_data)
+                send_push_to_user(conversation.company_id, 'company', sender_name, body, bill_data)
     except Exception as e:
         _safe_log(f'[FCM] notify_bill_sent error: {e}')
 
 
-# ===========================================================================
-# 5. ORDER LOCKED (Tokens debited/locked for pickup guarantee)
-# ===========================================================================
 def notify_order_locked(conversation, coins_locked):
     try:
         if not conversation or not conversation.company_id:
             return
-        buyer_name = conversation.enduser.endusername if conversation.enduser else 'Customer'
-        store_name = conversation.company.companyname if conversation.company else 'Store'
-        
-        # 1. Notify Company (Store Owner) that customer guaranteed pickup
+        buyer_name = _enduser_name(conversation)
+        store_name = _company_name(conversation)
+
         data = {
             'type': 'order_locked',
             'conversation_id': str(conversation.id),
             'company_id': str(conversation.company_id),
-            'enduser_id': str(conversation.enduser_id or ''),
-            'sender_type': 'enduser', 'sender_name': buyer_name, 'title_name': buyer_name,
+            'enduser_id': str(conversation.end_user_id or ''),
+            'sender_type': 'enduser',
+            'sender_name': buyer_name,
+            'title_name': buyer_name,
             'coins_locked': str(coins_locked),
         }
         send_push_to_user(
-            conversation.company_id, 'company',
+            conversation.company_id,
+            'company',
             buyer_name,
             f'Order Locked ({coins_locked} Tokens)\nCustomer confirmed pickup guarantee.',
             data,
         )
 
-        # 2. Notify Customer (EndUser) that their tokens were locked as guarantee
-        if conversation.enduser_id and coins_locked and int(coins_locked) > 0:
+        if conversation.end_user_id and coins_locked and int(coins_locked) > 0:
             cust_data = {
                 'type': 'order_locked',
                 'conversation_id': str(conversation.id),
                 'company_id': str(conversation.company_id or ''),
-                'enduser_id': str(conversation.enduser_id),
-                'sender_type': 'company', 'sender_name': store_name, 'title_name': store_name,
+                'enduser_id': str(conversation.end_user_id),
+                'sender_type': 'company',
+                'sender_name': store_name,
+                'title_name': store_name,
                 'coins_locked': str(coins_locked),
             }
             send_push_to_user(
-                conversation.enduser_id, 'enduser',
+                conversation.end_user_id,
+                'enduser',
                 store_name,
                 f'Order Confirmed ({coins_locked} Tokens Locked)\nPickup guarantee active.',
                 cust_data,
@@ -538,23 +535,23 @@ def notify_order_locked(conversation, coins_locked):
         _safe_log(f'[FCM] notify_order_locked error: {e}')
 
 
-# ===========================================================================
-# 6. ORDER PACKED
-# ===========================================================================
 def notify_order_packed(conversation):
     try:
-        if not conversation or not conversation.enduser_id:
+        if not conversation or not conversation.end_user_id:
             return
-        store_name = conversation.company.companyname if conversation.company else 'Store'
+        store_name = _company_name(conversation)
         data = {
             'type': 'order_packed',
             'conversation_id': str(conversation.id),
             'company_id': str(conversation.company_id or ''),
-            'enduser_id': str(conversation.enduser_id),
-            'sender_type': 'company', 'sender_name': store_name, 'title_name': store_name,
+            'enduser_id': str(conversation.end_user_id),
+            'sender_type': 'company',
+            'sender_name': store_name,
+            'title_name': store_name,
         }
         send_push_to_user(
-            conversation.enduser_id, 'enduser',
+            conversation.end_user_id,
+            'enduser',
             store_name,
             'Order Packed & Ready for Pickup\nPlease collect within 6 hours.',
             data,
@@ -563,15 +560,12 @@ def notify_order_packed(conversation):
         _safe_log(f'[FCM] notify_order_packed error: {e}')
 
 
-# ===========================================================================
-# 7. ORDER PICKED UP (Tokens refunded/credited back to Customer)
-# ===========================================================================
 def notify_order_picked_up(conversation, coins_refunded=0):
     try:
-        if not conversation or not conversation.enduser_id:
+        if not conversation or not conversation.end_user_id:
             return
-        store_name = conversation.company.companyname if conversation.company else 'Store'
-        buyer_name = conversation.enduser.endusername if conversation.enduser else 'Customer'
+        store_name = _company_name(conversation)
+        buyer_name = _enduser_name(conversation)
         body = (
             f'Order Picked Up Successfully\n{coins_refunded} Tokens refunded to your wallet.'
             if coins_refunded and int(coins_refunded) > 0
@@ -581,25 +575,28 @@ def notify_order_picked_up(conversation, coins_refunded=0):
             'type': 'order_picked_up',
             'conversation_id': str(conversation.id),
             'company_id': str(conversation.company_id or ''),
-            'enduser_id': str(conversation.enduser_id),
-            'sender_type': 'company', 'sender_name': store_name, 'title_name': store_name,
+            'enduser_id': str(conversation.end_user_id),
+            'sender_type': 'company',
+            'sender_name': store_name,
+            'title_name': store_name,
             'coins_refunded': str(coins_refunded),
         }
-        # 1. Notify Customer of refunded tokens
-        send_push_to_user(conversation.enduser_id, 'enduser', store_name, body, data)
+        send_push_to_user(conversation.end_user_id, 'enduser', store_name, body, data)
 
-        # 2. Notify Company of completed pickup & deposit released
         if conversation.company_id and coins_refunded and int(coins_refunded) > 0:
             comp_data = {
                 'type': 'order_picked_up',
                 'conversation_id': str(conversation.id),
                 'company_id': str(conversation.company_id),
-                'enduser_id': str(conversation.enduser_id or ''),
-                'sender_type': 'company', 'sender_name': buyer_name, 'title_name': buyer_name,
+                'enduser_id': str(conversation.end_user_id or ''),
+                'sender_type': 'company',
+                'sender_name': buyer_name,
+                'title_name': buyer_name,
                 'coins_refunded': str(coins_refunded),
             }
             send_push_to_user(
-                conversation.company_id, 'company',
+                conversation.company_id,
+                'company',
                 buyer_name,
                 f'Order Picked Up\n{coins_refunded} Tokens refunded to customer.',
                 comp_data,
@@ -608,9 +605,6 @@ def notify_order_picked_up(conversation, coins_refunded=0):
         _safe_log(f'[FCM] notify_order_picked_up error: {e}')
 
 
-# ===========================================================================
-# 8. DIRECT TOKEN CREDIT & DEBIT (Wallet Transactions)
-# ===========================================================================
 def notify_token_credit(user_id, user_type, tokens, reason='Tokens credited', balance=None):
     try:
         title = 'Tokens Credited'
@@ -651,4 +645,3 @@ def notify_token_debit(user_id, user_type, tokens, reason='Tokens debited', bala
         send_push_to_user(user_id, user_type, title, body, data)
     except Exception as e:
         _safe_log(f'[FCM] notify_token_debit error: {e}')
-

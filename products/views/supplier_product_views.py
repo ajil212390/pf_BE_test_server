@@ -1,58 +1,193 @@
 import uuid
 
-from rest_framework import status
-from rest_framework.decorators import api_view, parser_classes
-from rest_framework.parsers import MultiPartParser, FormParser, JSONParser
-from rest_framework.response import Response
+from django.conf import settings
 from django.core.files.storage import default_storage
+from django.core.paginator import Paginator
 from django.db import transaction
 from django.db.models import Q
-from drf_spectacular.utils import extend_schema, inline_serializer
-from rest_framework import serializers
+from django.utils import timezone
+from rest_framework import status
+from rest_framework.decorators import api_view, parser_classes
+from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
+from rest_framework.response import Response
 
 from ..models import (
-    SupplierCatalogProduct, CustomerSupplierMap, CustomerProduct,
-    Supplier, Products, Company, Productcategory,
-    Productunit, Conversation, ChatMessage, Supplieruser,
-    SupplierManager, SupplierExecutive, ExecutiveAllocation,
+    ChatMessage,
+    CompanySupplierMap,
+    Conversation,
+    GlobalProduct,
+    Maincategory,
+    ProductMapping,
+    Productunit,
+    Subcategory,
+    Supplier,
+    SupplierBill,
+    SupplierProducts,
+    SupplierUser,
 )
-from ..serializers import build_product_photo_urls, build_supplier_logo_url
 
 
-def _resolve_taxonomy_ids(data):
-    """Resolve Category and optional Unit from request payload."""
-    cat_id = data.get('category_id') or data.get('productcategoryid')
-    cat_name = (data.get('category_name') or data.get('categoryname') or data.get('category') or '').strip()
-    unit_id = data.get('unit_id') or data.get('productunitid')
-    unit_name = (data.get('unit_name') or data.get('unitname') or data.get('unit') or '').strip()
+def _build_media_url(raw_path, request):
+    path = (str(raw_path).strip() if raw_path else '')
+    if not path:
+        return None
+    if path.startswith('http://') or path.startswith('https://'):
+        return path
+    media_url = getattr(settings, 'MEDIA_URL', '/media/')
+    if not media_url.startswith('/'):
+        media_url = f'/{media_url}'
+    if not media_url.endswith('/'):
+        media_url = f'{media_url}/'
+    rel = f"{media_url}{path.lstrip('/')}"
+    return request.build_absolute_uri(rel) if request else rel
 
-    cat_obj = None
-    if cat_id:
-        try:
-            cat_obj = Productcategory.objects.filter(productcategoryid=int(cat_id)).first()
-        except (TypeError, ValueError):
-            cat_obj = None
-    if not cat_obj and cat_name:
-        cat_obj = Productcategory.objects.filter(productcategoryname__iexact=cat_name).first()
-        if not cat_obj:
-            cat_obj = Productcategory.objects.create(productcategoryname=cat_name[:100])
 
-    unit_obj = None
-    if unit_id:
-        try:
-            unit_obj = Productunit.objects.filter(productunitid=int(unit_id)).first()
-        except (TypeError, ValueError):
-            unit_obj = None
-    if not unit_obj and unit_name:
-        unit_obj = Productunit.objects.filter(productunitname__iexact=unit_name).first()
-        if not unit_obj:
-            unit_obj = Productunit.objects.create(productunitname=unit_name[:50])
+def _build_photo_urls(raw_path, request):
+    raw = (str(raw_path).strip() if raw_path else '')
+    if not raw:
+        return []
+    urls = []
+    for part in raw.split(','):
+        u = _build_media_url(part.strip(), request)
+        if u:
+            urls.append(u)
+    return urls
 
-    return cat_obj, unit_obj
+
+def _get_supplier_for_request(request):
+    role = getattr(request.user, 'role', None)
+    if role == 'supplier':
+        if getattr(request.user, 'supplier_id', None):
+            sup = Supplier.objects.filter(supplierid=request.user.supplier_id).first()
+            if sup:
+                return sup
+        if getattr(request.user, 'supplier_user_id', None):
+            su = SupplierUser.objects.select_related('supplier').filter(
+                supplier_user_id=request.user.supplier_user_id
+            ).first()
+            if su and su.supplier:
+                return su.supplier
+    if role == 'admin':
+        ident = (
+            request.GET.get('supplier_id')
+            or request.data.get('supplier_id')
+            or request.GET.get('supplier_user_id')
+            or request.data.get('supplier_user_id')
+        )
+        if ident:
+            try:
+                ident_int = int(ident)
+                sup = Supplier.objects.filter(supplierid=ident_int).first()
+                if sup:
+                    return sup
+                su = SupplierUser.objects.select_related('supplier').filter(
+                    supplier_user_id=ident_int
+                ).first()
+                if su:
+                    return su.supplier
+            except (TypeError, ValueError):
+                pass
+    return None
+
+
+def _page_queryset(request, queryset, page_size=50):
+    try:
+        requested_size = int(request.query_params.get('page_size', page_size))
+    except (TypeError, ValueError):
+        requested_size = page_size
+    requested_size = max(1, min(requested_size, 100))
+    paginator = Paginator(queryset, requested_size)
+    page = paginator.get_page(request.query_params.get('page', 1))
+    return page, {
+        'count': paginator.count,
+        'page': page.number,
+        'page_size': requested_size,
+        'total_pages': paginator.num_pages,
+    }
+
+
+def _apply_sort(qs, sort_param, name_field, id_field, cat_field):
+    s = (sort_param or '').strip().lower()
+    if s in ('name_asc', 'az', 'a_z', 'name'):
+        return qs.order_by(name_field, id_field)
+    if s in ('name_desc', 'za', 'z_a'):
+        return qs.order_by(f'-{name_field}', f'-{id_field}')
+    if s in ('category', 'cat'):
+        return qs.order_by(cat_field, name_field)
+    if s in ('oldest', 'id_asc'):
+        return qs.order_by(id_field)
+    return qs.order_by(f'-{id_field}')
+
+
+def _serialize_global_product(gp, request=None, already_in_my_catalog=False):
+    sub = gp.subcategory
+    main = sub.maincategory if sub else None
+    unit = gp.unit
+    sub_name = sub.subcategoryname if sub else ''
+    main_name = main.maincategoryname if main else ''
+    combined_cat = f'{main_name} · {sub_name}' if (main_name and sub_name) else (sub_name or main_name)
+    return {
+        'id': gp.global_product_id,
+        'global_product_id': gp.global_product_id,
+        'productid': gp.global_product_id,
+        'global_product_name': gp.global_product_name,
+        'productname': gp.global_product_name,
+        'maincategoryid': main.maincategoryid if main else None,
+        'maincategoryname': main_name,
+        'subcategoryid': sub.subcategoryid if sub else None,
+        'subcategoryname': sub_name,
+        'categoryid': sub.subcategoryid if sub else None,
+        'categoryname': combined_cat,
+        'unitid': unit.unitid if unit else None,
+        'unit_id': unit.unitid if unit else None,
+        'unitname': unit.unitname if unit else '',
+        'productphotourl': _build_photo_urls(gp.global_image_path, request),
+        'already_in_my_catalog': already_in_my_catalog,
+        'catalog_status_message': 'Already exists in your product catalogue.' if already_in_my_catalog else '',
+        'created_at': gp.createdat.isoformat() if gp.createdat else None,
+    }
+
+
+def _serialize_supplier_product(sp, request=None):
+    gp = sp.global_product
+    sub = gp.subcategory if gp else None
+    main = sub.maincategory if sub else None
+    unit = gp.unit if gp else None
+    sub_name = sub.subcategoryname if sub else ''
+    main_name = main.maincategoryname if main else ''
+    return {
+        'id': sp.supplier_product_id,
+        'supplier_product_id': sp.supplier_product_id,
+        'supplier_id': sp.supplier_id,
+        'supplier_product_name': sp.supplier_product_name,
+        'productname': sp.supplier_product_name,
+        'global_product_id': gp.global_product_id if gp else None,
+        'productid': gp.global_product_id if gp else None,
+        'global_product_name': gp.global_product_name if gp else '',
+        'maincategoryid': main.maincategoryid if main else None,
+        'maincategoryname': main_name,
+        'subcategoryid': sub.subcategoryid if sub else None,
+        'subcategoryname': sub_name,
+        'categoryid': sub.subcategoryid if sub else None,
+        'categoryname': sub_name or main_name,
+        'unit_id': unit.unitid if unit else None,
+        'unitid': unit.unitid if unit else None,
+        'unitname': unit.unitname if unit else '',
+        'productphotourl': _build_photo_urls(
+            gp.global_image_path if gp else '', request
+        ),
+        'is_active': True,
+        'catalog_status_confirmed': True,
+    }
 
 
 def _save_uploaded_product_photos(request, existing_retained=None):
-    files = request.FILES.getlist('productphotopath') or request.FILES.getlist('photos') or request.FILES.getlist('image')
+    files = (
+        request.FILES.getlist('productphotopath')
+        or request.FILES.getlist('photopath')
+        or request.FILES.getlist('photos')
+        or request.FILES.getlist('image')
+    )
     retained_raw = existing_retained if existing_retained is not None else (request.data.get('retained_images') or '')
     saved_paths = []
     if retained_raw:
@@ -63,484 +198,404 @@ def _save_uploaded_product_photos(request, existing_retained=None):
                     s = s.split('/media/', 1)[1]
                 saved_paths.append(s)
     for f in files:
-        filename = f"scaled_{uuid.uuid4().hex}_{f.name}"
+        ext = f.name.rsplit('.', 1)[-1].lower() if '.' in f.name else 'jpg'
+        filename = f"global_products/{uuid.uuid4().hex}.{ext}"
         saved_paths.append(default_storage.save(filename, f))
     return ','.join(saved_paths)
 
 
-def _get_product_taxonomy(product):
-    category = getattr(product, 'productcategoryid', None)
-    unit = getattr(product, 'productunitid', None)
-    return (
-        getattr(category, 'productcategoryname', '') or '',
-        getattr(unit, 'productunitname', '') or '',
-    )
+def _resolve_subcategory_and_unit(data):
+    sub_id = data.get('subcategory_id') or data.get('subcategoryid') or data.get('category_id') or data.get('productcategoryid')
+    sub_name = (data.get('subcategory_name') or data.get('subcategoryname') or data.get('category_name') or data.get('categoryname') or '').strip()
+    main_id = data.get('maincategory_id') or data.get('maincategoryid')
+    main_name = (data.get('maincategory_name') or data.get('maincategoryname') or '').strip()
+
+    sub_obj = None
+    if sub_id:
+        try:
+            sub_obj = Subcategory.objects.select_related('maincategory').filter(subcategoryid=int(sub_id)).first()
+        except (TypeError, ValueError):
+            sub_obj = None
+    if not sub_obj and sub_name:
+        qs = Subcategory.objects.select_related('maincategory').filter(subcategoryname__iexact=sub_name)
+        if main_id:
+            try:
+                qs = qs.filter(maincategory_id=int(main_id))
+            except (TypeError, ValueError):
+                pass
+        sub_obj = qs.first()
+        if not sub_obj and (main_id or main_name):
+            main_obj = None
+            if main_id:
+                try:
+                    main_obj = Maincategory.objects.filter(maincategoryid=int(main_id)).first()
+                except (TypeError, ValueError):
+                    main_obj = None
+            if not main_obj and main_name:
+                main_obj, _ = Maincategory.objects.get_or_create(maincategoryname=main_name[:200])
+            if main_obj:
+                sub_obj = Subcategory.objects.create(maincategory=main_obj, subcategoryname=sub_name[:200])
+
+    unit_id = data.get('unit_id') or data.get('unitid') or data.get('productunitid')
+    unit_name = (data.get('unit_name') or data.get('unitname') or data.get('unit') or '').strip()
+    unit_obj = None
+    if unit_id:
+        try:
+            unit_obj = Productunit.objects.filter(unitid=int(unit_id)).first()
+        except (TypeError, ValueError):
+            unit_obj = None
+    if not unit_obj and unit_name:
+        unit_obj = Productunit.objects.filter(unitname__iexact=unit_name).first()
+        if not unit_obj:
+            unit_obj = Productunit.objects.create(unitname=unit_name[:200])
+
+    return sub_obj, unit_obj
 
 
-def _serialize_supplier_catalog_product(sp, request=None):
-    cat_obj = sp.category
-    unit_obj = sp.unit
-    raw_photo = (sp.productphotopath or '').strip()
-    photo_urls = build_product_photo_urls(raw_photo, request)
-    cat_name = cat_obj.productcategoryname if cat_obj else ''
-
-    return {
-        'id': sp.supplier_product_id,
-        'supplier_product_id': sp.supplier_product_id,
-        'supplier_id': sp.supplier_user_id,
-        'supplier_product_name': sp.supplier_product_name,
-        'productname': sp.supplier_product_name,
-        'reference_table_name': sp.reference_table_name,
-        'reference_table_id': sp.reference_table_id,
-        'global_product_id': sp.reference_table_id if sp.reference_table_name == 'global_product' else None,
-        'productid': sp.reference_table_id or sp.supplier_product_id,
-        'categoryid': sp.category_id,
-        'categoryname': cat_name,
-        'unit_id': sp.unit_id,
-        'unitid': sp.unit_id,
-        'unitname': unit_obj.productunitname if unit_obj else '',
-        'productphotourl': photo_urls,
-        'is_active': sp.is_active,
-        'created_at': sp.created_at.isoformat() if sp.created_at else None,
-    }
-
-
-def _get_supplier_user_for_request(request):
-    role = getattr(request.user, 'role', None)
-    if role == 'supplier':
-        return Supplieruser.objects.filter(supplieruserid=request.user.supplier_user_id).first()
-    if role == 'admin':
-        su_id = request.GET.get('supplier_user_id') or request.data.get('supplier_user_id')
-        if su_id:
-            return Supplieruser.objects.filter(supplieruserid=su_id).first()
-    return None
-
-
-def _resolve_supplier_user_and_local_suppliers(company_id, identifier):
-    """Resolve a Supplieruser and all matching local Supplier ledger records in a company."""
-    su = Supplieruser.objects.filter(supplieruserid=identifier).first()
-    local_suppliers = Supplier.objects.filter(companyid_id=company_id)
-
-    matched_supplier = local_suppliers.filter(supplierid=identifier).first()
-    if not su and matched_supplier:
-        q = Q()
-        if matched_supplier.supplierphonenumber:
-            q |= Q(supplieruserphone=matched_supplier.supplierphonenumber)
-        if matched_supplier.suppliergst:
-            q |= Q(supplierusergstnumber=matched_supplier.suppliergst)
-        if matched_supplier.suppliername:
-            q |= Q(suppliername__iexact=matched_supplier.suppliername.strip())
-        if q:
-            su = Supplieruser.objects.filter(q).first()
-
-    if su:
-        q = Q(supplierid=su.supplierid_id) if su.supplierid_id else Q(pk__in=[])
-        if su.supplieruserphone:
-            q |= Q(supplierphonenumber=su.supplieruserphone)
-        if su.supplierusergstnumber:
-            q |= Q(suppliergst=su.supplierusergstnumber)
-        if su.suppliername:
-            q |= Q(suppliername__iexact=su.suppliername.strip())
-        matched_qs = local_suppliers.filter(q).distinct()
-    elif matched_supplier:
-        matched_qs = local_suppliers.filter(supplierid=matched_supplier.supplierid)
-    else:
-        matched_qs = Supplier.objects.none()
-
-    return su, matched_qs
-
-
-def _ensure_accepted_map_and_local_supplier(company, su):
-    """Ensure Table 3 (`CustomerSupplierMap`) and local `Supplier` ledger row exist as accepted/connected."""
-    csm = None
-    if su and company:
-        csm, created = CustomerSupplierMap.objects.get_or_create(
-            supplier_user=su,
-            customer=company,
-            defaults={'status': 'accepted'},
-        )
-        if not created and csm.status != 'accepted':
-            csm.status = 'accepted'
-            csm.save(update_fields=['status', 'updated_at'])
-
-    local_supplier = None
-    if su and company:
-        q = Q(supplierid=su.supplierid_id) if su.supplierid_id else Q(pk__in=[])
-        if su.supplieruserphone:
-            q |= Q(supplierphonenumber=su.supplieruserphone)
-        if su.supplierusergstnumber:
-            q |= Q(suppliergst=su.supplierusergstnumber)
-        if su.suppliername:
-            q |= Q(suppliername__iexact=su.suppliername.strip())
-        local_supplier = Supplier.objects.filter(companyid=company).filter(q).first()
-        if not local_supplier:
-            local_supplier = Supplier.objects.create(
-                suppliername=su.suppliername or su.supplierusername or 'Supplier',
-                supplierphonenumber=su.supplieruserphone,
-                supplieraddress=su.supplieruseraddress,
-                supplieremail=su.supplieruseremail,
-                suppliergst=su.supplierusergstnumber,
-                isconnected=1,
-                companyid=company,
-                location_coordinates=getattr(su, 'location_coordinates', None),
-            )
-        else:
-            local_supplier.isconnected = 1
-            local_supplier.suppliername = su.suppliername or local_supplier.suppliername
-            local_supplier.supplieraddress = su.supplieruseraddress or local_supplier.supplieraddress
-            local_supplier.supplieremail = su.supplieruseremail or local_supplier.supplieremail
-            local_supplier.suppliergst = su.supplierusergstnumber or local_supplier.suppliergst
-            local_supplier.save()
-        if not su.supplierid_id:
-            su.supplierid = local_supplier
-            su.save(update_fields=['supplierid'])
-
-    return csm, local_supplier
-
-
-@extend_schema(
-    responses={200: inline_serializer(
-        name='SupplierProductsResponse',
-        fields={
-            'id': serializers.IntegerField(),
-            'supplier_product_id': serializers.IntegerField(),
-            'customer_product_id': serializers.IntegerField(allow_null=True),
-            'product_id': serializers.IntegerField(),
-            'supplier_id': serializers.IntegerField(allow_null=True),
-            'company_id': serializers.IntegerField(allow_null=True),
-            'product_name': serializers.CharField(),
-            'product_price': serializers.FloatField(),
-            'supplier_price': serializers.FloatField(allow_null=True),
-            'is_active': serializers.BooleanField(),
-            'category_name': serializers.CharField(required=False),
-            'unit': serializers.CharField(required=False),
-        },
-        many=True
-    )}
-)
 @api_view(['GET'])
-def get_supplier_products(request, supplier_id):
-    """Fetch supplier products for Executive field ordering & Company-Exec chat sheet using the 4-table flow."""
-    company_id = request.GET.get('companyid') or request.GET.get('company_id')
-    executive_id = request.GET.get('executive_id')
-    manager_id = request.GET.get('manager_id')
-    role = getattr(request.user, 'role', None)
+def maincategories_list(request):
+    """Return all Main Categories with their nested Subcategories."""
+    mains = Maincategory.objects.all().order_by('maincategoryname')
+    subs = Subcategory.objects.select_related('maincategory').all().order_by('subcategoryname')
+    subs_by_main = {}
+    for s in subs:
+        subs_by_main.setdefault(s.maincategory_id, []).append({
+            'id': s.subcategoryid,
+            'subcategoryid': s.subcategoryid,
+            'maincategoryid': s.maincategory_id,
+            'name': s.subcategoryname,
+            'subcategoryname': s.subcategoryname,
+        })
+    result = []
+    for m in mains:
+        result.append({
+            'id': m.maincategoryid,
+            'maincategoryid': m.maincategoryid,
+            'name': m.maincategoryname,
+            'maincategoryname': m.maincategoryname,
+            'subcategories': subs_by_main.get(m.maincategoryid, []),
+        })
+    return Response(result, status=status.HTTP_200_OK)
 
-    supp_user = None
-    local_supplier = None
 
-    if role == 'company':
+@api_view(['GET'])
+def subcategories_list(request):
+    """Return Subcategories, optionally filtered by ?maincategory_id=."""
+    qs = Subcategory.objects.select_related('maincategory').all().order_by('subcategoryname')
+    raw_main = request.query_params.get('maincategory_id') or request.query_params.get('maincategoryid')
+    if raw_main:
         try:
-            requested_company_id = int(company_id)
+            qs = qs.filter(maincategory_id=int(raw_main))
         except (TypeError, ValueError):
-            return Response({'error': 'A company context is required.'}, status=status.HTTP_400_BAD_REQUEST)
-        if requested_company_id != request.user.company_id:
-            return Response({'error': 'Not authorized for this company.'}, status=status.HTTP_403_FORBIDDEN)
-        company_id = request.user.company_id
-        if executive_id:
-            exe = SupplierExecutive.objects.select_related('manager', 'supplier_user').filter(executiveid=executive_id).first()
-            if exe:
-                supp_user = exe.supplier_user or (exe.manager.supplier_user if exe.manager else None)
-        if not supp_user and supplier_id and int(supplier_id) > 0:
-            supp_user, matched = _resolve_supplier_user_and_local_suppliers(company_id, int(supplier_id))
-            local_supplier = matched.first()
+            pass
+    result = [
+        {
+            'id': s.subcategoryid,
+            'subcategoryid': s.subcategoryid,
+            'maincategoryid': s.maincategory_id,
+            'maincategoryname': s.maincategory.maincategoryname if s.maincategory else '',
+            'name': s.subcategoryname,
+            'subcategoryname': s.subcategoryname,
+        }
+        for s in qs
+    ]
+    return Response(result, status=status.HTTP_200_OK)
 
-    elif role == 'executive':
-        requested_executive_id = request.user.executive_id or getattr(request.user, 'user_id', None)
-        if executive_id and requested_executive_id and int(executive_id) != requested_executive_id:
-            return Response({'error': 'Not authorized for this executive.'}, status=status.HTTP_403_FORBIDDEN)
-        executive_id = requested_executive_id or (int(executive_id) if executive_id else None)
-        try:
-            company_id = int(company_id)
-        except (TypeError, ValueError):
-            return Response({'error': 'A company context is required.'}, status=status.HTTP_400_BAD_REQUEST)
-        if not ExecutiveAllocation.objects.filter(executive_id=executive_id, company_id=company_id).exists():
-            return Response({'error': 'Executive is not allocated to this company.'}, status=status.HTTP_403_FORBIDDEN)
-        exe = SupplierExecutive.objects.select_related('manager', 'supplier_user').filter(executiveid=executive_id).first()
-        if exe:
-            supp_user = exe.supplier_user or (exe.manager.supplier_user if exe.manager else None)
 
-    elif role == 'manager':
-        requested_manager_id = request.user.manager_id or getattr(request.user, 'user_id', None)
-        if manager_id and requested_manager_id and int(manager_id) != requested_manager_id:
-            return Response({'error': 'Not authorized for this manager.'}, status=status.HTTP_403_FORBIDDEN)
-        manager_id = requested_manager_id or (int(manager_id) if manager_id else None)
-        try:
-            company_id = int(company_id)
-        except (TypeError, ValueError):
-            return Response({'error': 'A company context is required.'}, status=status.HTTP_400_BAD_REQUEST)
-        if not ExecutiveAllocation.objects.filter(executive__manager_id=manager_id, company_id=company_id).exists():
-            return Response({'error': 'This manager has no executive allocated to the company.'}, status=status.HTTP_403_FORBIDDEN)
-        mgr = SupplierManager.objects.select_related('supplier_user').filter(manager_id=manager_id).first()
-        if mgr:
-            supp_user = mgr.supplier_user
+@api_view(['GET'])
+def categories_list(request):
+    """Compatibility categories endpoint backed by Subcategory + Maincategory."""
+    qs = Subcategory.objects.select_related('maincategory').all().order_by('maincategory__maincategoryname', 'subcategoryname')
+    result = [
+        {
+            'id': s.subcategoryid,
+            'productcategoryid': s.subcategoryid,
+            'subcategoryid': s.subcategoryid,
+            'name': s.subcategoryname,
+            'productcategoryname': s.subcategoryname,
+            'maincategoryid': s.maincategory_id,
+            'maincategoryname': s.maincategory.maincategoryname if s.maincategory else '',
+        }
+        for s in qs
+    ]
+    return Response(result, status=status.HTTP_200_OK)
 
-    elif role == 'supplier':
-        supp_user = Supplieruser.objects.filter(supplieruserid=request.user.supplier_user_id).first()
-        try:
-            company_id = int(company_id)
-        except (TypeError, ValueError):
-            company_id = None
 
-    elif role == 'admin':
-        if supplier_id and int(supplier_id) > 0:
-            supp_user = Supplieruser.objects.filter(supplieruserid=supplier_id).first()
-        try:
-            company_id = int(company_id) if company_id else None
-        except (TypeError, ValueError):
-            company_id = None
-    else:
-        return Response({'error': 'Not authorized to view supplier products.'}, status=status.HTTP_403_FORBIDDEN)
+@api_view(['GET'])
+def units_list(request):
+    units = Productunit.objects.all().order_by('unitname')
+    result = [
+        {
+            'id': u.unitid,
+            'unitid': u.unitid,
+            'productunitid': u.unitid,
+            'name': u.unitname,
+            'unitname': u.unitname,
+            'productunitname': u.unitname,
+        }
+        for u in units
+    ]
+    return Response(result, status=status.HTTP_200_OK)
 
-    if not supp_user and company_id and supplier_id:
-        supp_user, matched = _resolve_supplier_user_and_local_suppliers(company_id, int(supplier_id))
-        local_supplier = matched.first()
 
-    if not supp_user:
-        return Response([], status=status.HTTP_200_OK)
+@api_view(['GET'])
+def supplier_dashboard(request, supplier_user_id):
+    """Minimal dashboard payload for SupplierDashboardScreen (company mappings & product previews)."""
+    if getattr(request.user, 'role', None) != 'supplier':
+        return Response({'error': 'Not authorized for this supplier.'}, status=status.HTTP_403_FORBIDDEN)
+    if supplier_user_id not in {request.user.supplier_user_id, request.user.supplier_id}:
+        return Response({'error': 'Not authorized for this supplier.'}, status=status.HTTP_403_FORBIDDEN)
 
-    if not local_supplier and company_id:
-        _, matched = _resolve_supplier_user_and_local_suppliers(company_id, supp_user.supplieruserid)
-        local_supplier = matched.first()
+    sup = _get_supplier_for_request(request)
+    if not sup:
+        return Response({'error': 'Supplier profile not found.'}, status=status.HTTP_404_NOT_FOUND)
 
-    imported_cp_by_sp = {}
-    if company_id:
-        csm = CustomerSupplierMap.objects.filter(
-            supplier_user=supp_user,
-            customer_id=company_id,
-            status='accepted',
-        ).first()
-        if csm:
-            for cp in CustomerProduct.objects.filter(
-                customer_supplier_map=csm,
-                is_active=True,
-                supplier_product__is_active=True,
-            ).select_related(
-                'supplier_product',
-                'supplier_product__category',
-                'supplier_product__unit',
-            ):
-                imported_cp_by_sp[cp.supplier_product_id] = cp
+    from .bills_views import allocate_payments_to_bills, is_note_entry, is_payment_entry
 
-    catalog_qs = SupplierCatalogProduct.objects.filter(
-        supplier_user=supp_user,
-        is_active=True,
-    ).select_related('category', 'unit').order_by('-supplier_product_id')
-
-    data = []
-    source_sps = (
-        [cp.supplier_product for cp in imported_cp_by_sp.values()]
-        if imported_cp_by_sp
-        else list(catalog_qs)
+    mappings = (
+        CompanySupplierMap.objects
+        .filter(supplier=sup, is_active=True)
+        .select_related('company')
+        .order_by('-company_supplier_map_id')
     )
-    for sp in source_sps:
-        ser = _serialize_supplier_catalog_product(sp, request)
-        cp = imported_cp_by_sp.get(sp.supplier_product_id)
-        data.append({
-            'id': sp.supplier_product_id,
-            'supplier_product_id': sp.supplier_product_id,
-            'supplierproductid': sp.supplier_product_id,
-            'customer_product_id': cp.customer_product_id if cp else None,
-            'product_id': ser['global_product_id'] or sp.supplier_product_id,
-            'productid': ser['global_product_id'] or sp.supplier_product_id,
-            'supplier_id': local_supplier.supplierid if local_supplier else supp_user.supplieruserid,
-            'supplierid': local_supplier.supplierid if local_supplier else supp_user.supplieruserid,
-            'supplier_user_id': supp_user.supplieruserid,
-            'company_id': company_id,
-            'companyid': company_id,
-            'product_name': ser['supplier_product_name'],
-            'product_price': 0.0,
-            'supplier_price': 0.0,
-            'is_active': sp.is_active,
-            'category_name': ser['categoryname'],
-            'unit': ser['unitname'],
-            'productphotourl': ser['productphotourl'],
+    map_by_cid = {m.company_id: m for m in mappings if m.company_id}
+
+    all_sup_bills = list(
+        SupplierBill.objects
+        .filter(supplier=sup)
+        .select_related('company')
+        .order_by('-supplierbilldate', '-supplierbillid')
+    )
+    bills_by_cid = {}
+    company_objs = {m.company_id: m.company for m in mappings if m.company}
+    for b in all_sup_bills:
+        if b.company_id:
+            bills_by_cid.setdefault(b.company_id, []).append(b)
+            if b.company and b.company_id not in company_objs:
+                company_objs[b.company_id] = b.company
+
+    companies_data = []
+    total_bills = 0
+    total_amount = 0.0
+    total_paid = 0.0
+    total_balance = 0.0
+    total_debit_notes = 0
+    total_debit_amount = 0.0
+
+    for cid, comp in company_objs.items():
+        c_bills = bills_by_cid.get(cid, [])
+        s_purchases = [b for b in c_bills if not is_note_entry(b.supplierbilltype) and not is_payment_entry(b.supplierbilltype, b.supplierbillno)]
+        s_notes = [b for b in c_bills if is_note_entry(b.supplierbilltype)]
+        s_pays = [b for b in c_bills if is_payment_entry(b.supplierbilltype, b.supplierbillno)]
+        allocate_payments_to_bills(s_purchases, s_pays, is_customer=False)
+
+        c_cnt = len(s_purchases)
+        c_amt = sum(float(b.supplierbillamount or 0) for b in s_purchases)
+        c_paid = sum(float(b.supplierbillamount or 0) for b in s_pays)
+        if c_paid == 0.0:
+            c_paid = sum(float(b.paidamount or 0) for b in s_purchases)
+        c_notes_cnt = len(s_notes)
+        c_notes_amt = sum(float(b.supplierbillamount or 0) for b in s_notes)
+        c_bal = max(0.0, (c_amt - c_notes_amt) - c_paid)
+
+        total_bills += c_cnt
+        total_amount += c_amt
+        total_paid += c_paid
+        total_balance += c_bal
+        total_debit_notes += c_notes_cnt
+        total_debit_amount += c_notes_amt
+
+        m = map_by_cid.get(cid)
+        companies_data.append({
+            'company_id': comp.companyid,
+            'company_name': comp.company_name,
+            'company_phone': comp.company_phone or '',
+            'company_address': comp.company_address or '',
+            'supplier_id': sup.supplierid,
+            'company_supplier_map_id': m.company_supplier_map_id if m else None,
+            'mapping_id': m.company_supplier_map_id if m else None,
+            'is_connected': 1 if m else 0,
+            'summary': {
+                'bills_count': c_cnt,
+                'total_amount': c_amt,
+                'paid_amount': c_paid,
+                'balance': c_bal,
+                'debit_notes_count': c_notes_cnt,
+                'debit_notes_amount': c_notes_amt,
+            },
         })
 
-    return Response(data, status=status.HTTP_200_OK)
-
-
-@extend_schema(
-    request=inline_serializer(
-        name='ManageSupplierProductsRequest',
-        fields={
-            'product_ids': serializers.ListField(child=serializers.IntegerField()),
-        }
+    sps = list(
+        SupplierProducts.objects
+        .filter(supplier=sup)
+        .select_related(
+            'global_product',
+            'global_product__subcategory',
+            'global_product__subcategory__maincategory',
+        )
+        .order_by('-supplier_product_id')
     )
-)
-@api_view(['POST'])
-def manage_supplier_products(request, supplier_id):
-    """Legacy-compatible endpoint: delegates company-supplier selection into `CustomerSupplierMap` + `CustomerProduct`."""
-    raw_ids = request.data.get('supplier_product_ids') or request.data.get('product_ids') or []
-    request._full_data = {'supplier_product_ids': raw_ids}
-    return import_supplier_products(request, supplier_id)
+    previews = []
+    for sp in sps:
+        gp = sp.global_product
+        urls = _build_photo_urls(gp.global_image_path if gp else '', request)
+        sub = gp.subcategory if gp else None
+        previews.append({
+            'id': sp.supplier_product_id,
+            'product_id': gp.global_product_id if gp else sp.supplier_product_id,
+            'name': sp.supplier_product_name,
+            'category': sub.subcategoryname if sub else '',
+            'image_url': urls[0] if urls else None,
+        })
+    previews.sort(key=lambda item: 0 if item['image_url'] else 1)
 
+    direct_convs = Conversation.objects.filter(
+        Q(supplier=sup) | Q(supplier_user__supplier=sup),
+        conversation_type='supplier',
+    )
+    pending_reqs_count = direct_convs.filter(connection_status='pending').count()
+    unread_msgs_count = ChatMessage.objects.filter(
+        conversation__in=direct_convs,
+        is_read=False,
+    ).exclude(sender_type='supplier').count()
 
-@api_view(['GET'])
-def get_product_suppliers(request, product_id):
-    """Return suppliers offering a given customer_product_id / global_product_id / supplier_product_id."""
-    try:
-        role = getattr(request.user, 'role', None)
-        if role not in {'company', 'admin'}:
-            return Response({'error': 'Not authorized to view product suppliers.'}, status=status.HTTP_403_FORBIDDEN)
-
-        cp = None
-        if role == 'company':
-            cp = CustomerProduct.objects.select_related(
-                'customer_supplier_map__supplier_user',
-                'supplier_product',
-            ).filter(
-                customer_product_id=product_id,
-                customer_supplier_map__customer_id=request.user.company_id,
-                is_active=True,
-            ).first()
-
-        su_ids = set()
-        if cp:
-            su_ids.add(cp.supplier_product.supplier_user_id)
-            if cp.supplier_product.reference_table_name == 'global_product' and cp.supplier_product.reference_table_id:
-                for row_su_id in SupplierCatalogProduct.objects.filter(
-                    reference_table_name='global_product',
-                    reference_table_id=cp.supplier_product.reference_table_id,
-                    is_active=True,
-                ).values_list('supplier_user_id', flat=True):
-                    su_ids.add(row_su_id)
-        else:
-            for row_su_id in SupplierCatalogProduct.objects.filter(
-                Q(supplier_product_id=product_id) | Q(reference_table_name='global_product', reference_table_id=product_id),
-                is_active=True,
-            ).values_list('supplier_user_id', flat=True):
-                su_ids.add(row_su_id)
-
-        suppliers_data = []
-        connected_su_ids = set()
-        if role == 'company':
-            connected_su_ids = set(
-                CustomerSupplierMap.objects.filter(
-                    customer_id=request.user.company_id,
-                    status='accepted',
-                    supplier_user_id__in=su_ids,
-                ).values_list('supplier_user_id', flat=True)
-            )
-
-        for su in Supplieruser.objects.filter(supplieruserid__in=su_ids):
-            if role == 'company' and su.supplieruserid not in connected_su_ids:
-                continue
-            suppliers_data.append({
-                'id': su.supplieruserid,
-                'supplier_user_id': su.supplieruserid,
-                'name': su.suppliername or su.supplierusername or 'Supplier',
-                'phone': su.supplieruserphone or '',
-                'address': su.supplieruseraddress or '',
-                'email': su.supplieruseremail or '',
-                'gst_number': su.supplierusergstnumber or '',
-                'supplierlogourl': build_supplier_logo_url(su, request),
-                'is_active': True,
-                'is_connected': 1 if su.supplieruserid in connected_su_ids else 0,
-                'location_coordinates': su.location_coordinates or '',
-            })
-        return Response({'success': True, 'suppliers': suppliers_data}, status=status.HTTP_200_OK)
-    except Exception as e:
-        return Response({'success': False, 'error': str(e), 'suppliers': []}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+    return Response({
+        'overview': {
+            'total_companies': len(companies_data),
+            'total_bills': total_bills,
+            'total_amount': total_amount,
+            'total_paid': total_paid,
+            'total_balance': total_balance,
+            'total_debit_notes': total_debit_notes,
+            'total_debit_amount': total_debit_amount,
+            'executive_count': 0,
+            'field_orders_count': 0,
+            'total_products': len(sps),
+            'pending_connection_requests_count': pending_reqs_count,
+            'unread_supplier_messages_count': unread_msgs_count,
+            'supplierlogourl': _build_media_url(sup.supplier_logo_path, request),
+            'coins_balance': sup.coins_balance or 0,
+            'premium_tokens_balance': sup.premium_tokens_balance or 0,
+        },
+        'product_previews': previews[:10],
+        'companies': companies_data,
+    }, status=status.HTTP_200_OK)
 
 
 @api_view(['GET'])
 def supplier_global_products(request):
-    """Table 1 Search: search Global Product Pool (`products`) so supplier can copy & customize items."""
+    """Search the shared global_product pool filtered by query / maincategory / subcategory."""
     if getattr(request.user, 'role', None) not in {'supplier', 'admin'}:
         return Response({'error': 'Not authorized.'}, status=status.HTTP_403_FORBIDDEN)
-    su = _get_supplier_user_for_request(request)
+    sup = _get_supplier_for_request(request)
     q = (request.GET.get('q') or request.GET.get('search') or '').strip()
+    main_id = request.GET.get('maincategory_id') or request.GET.get('maincategoryid')
+    sub_id = request.GET.get('subcategory_id') or request.GET.get('subcategoryid')
+    sort_param = request.GET.get('sort') or 'oldest'
 
-    my_global_ids = set()
-    if su:
-        my_global_ids = set(
-            SupplierCatalogProduct.objects.filter(
-                supplier_user=su,
-                reference_table_name='global_product',
-                is_active=True,
-                reference_table_id__isnull=False,
-            ).values_list('reference_table_id', flat=True)
-        )
+    my_global_ids = set(
+        SupplierProducts.objects.filter(supplier=sup).values_list('global_product_id', flat=True)
+    ) if sup else set()
 
-    qs = Products.objects.select_related('productcategoryid', 'productunitid').order_by('productid')
+    qs = GlobalProduct.objects.select_related('subcategory', 'subcategory__maincategory', 'unit')
+    exclude_existing = str(request.GET.get('exclude_existing') or '').strip().lower() in {'1', 'true', 'yes'}
+    if exclude_existing and my_global_ids:
+        qs = qs.exclude(global_product_id__in=my_global_ids)
+    if main_id:
+        try:
+            qs = qs.filter(subcategory__maincategory_id=int(main_id))
+        except (TypeError, ValueError):
+            pass
+    if sub_id:
+        try:
+            qs = qs.filter(subcategory_id=int(sub_id))
+        except (TypeError, ValueError):
+            pass
     if q:
         qs = qs.filter(
-            Q(productname__icontains=q)
-            | Q(productcategoryid__productcategoryname__icontains=q)
-            | Q(productunitid__productunitname__icontains=q)
+            Q(global_product_name__icontains=q)
+            | Q(subcategory__subcategoryname__icontains=q)
+            | Q(subcategory__maincategory__maincategoryname__icontains=q)
+            | Q(unit__unitname__icontains=q)
         )
+    qs = _apply_sort(qs, sort_param, 'global_product_name', 'global_product_id', 'subcategory__subcategoryname')
 
-    best_by_name = {}
-    for p in qs[:250]:
-        key = (p.productname or '').strip().lower()
-        if not key:
-            continue
-        existing = best_by_name.get(key)
-        has_img = bool(p.productphotopath)
-        if existing is None or (has_img and not bool(existing.productphotopath)):
-            best_by_name[key] = p
-
-    items = []
-    for p in list(best_by_name.values())[:60]:
-        cat_obj = getattr(p, 'productcategoryid', None)
-        unit_obj = getattr(p, 'productunitid', None)
-        photos = build_product_photo_urls(str(p.productphotopath or ''), request)
-        items.append({
-            'global_product_id': p.productid,
-            'productid': p.productid,
-            'global_product_name': p.productname,
-            'productname': p.productname,
-            'categoryid': p.productcategoryid_id,
-            'categoryname': getattr(cat_obj, 'productcategoryname', '') or '',
-            'unitid': p.productunitid_id,
-            'unitname': getattr(unit_obj, 'productunitname', '') or '',
-            'productphotourl': photos,
-            'already_in_my_catalog': p.productid in my_global_ids,
-        })
-    return Response({'products': items}, status=status.HTTP_200_OK)
+    page, pagination = _page_queryset(request, qs)
+    items = [
+        _serialize_global_product(gp, request, already_in_my_catalog=(gp.global_product_id in my_global_ids))
+        for gp in page.object_list
+    ]
+    return Response({'products': items, 'pagination': pagination}, status=status.HTTP_200_OK)
 
 
 @api_view(['GET'])
 def supplier_my_products(request):
-    """Table 2 Read: Return the logged-in supplier's own `supplier_catalog_product` items."""
+    """Return logged-in supplier's own `supplier_products` items."""
     if getattr(request.user, 'role', None) not in {'supplier', 'admin'}:
         return Response({'error': 'Not authorized.'}, status=status.HTTP_403_FORBIDDEN)
-    su = _get_supplier_user_for_request(request)
-    if not su:
+    sup = _get_supplier_for_request(request)
+    if not sup:
         return Response({'error': 'Supplier account not found.'}, status=status.HTTP_404_NOT_FOUND)
 
-    sps = (
-        SupplierCatalogProduct.objects
-        .filter(supplier_user=su, is_active=True)
-        .select_related('category', 'unit')
-        .order_by('-supplier_product_id')
+    query = (request.query_params.get('q') or request.query_params.get('search') or '').strip()
+    sort_param = request.query_params.get('sort') or ''
+    sps = SupplierProducts.objects.filter(supplier=sup).select_related(
+        'global_product',
+        'global_product__subcategory',
+        'global_product__subcategory__maincategory',
+        'global_product__unit',
     )
-    result = [_serialize_supplier_catalog_product(sp, request) for sp in sps]
-    return Response({'products': result, 'total': len(result)}, status=status.HTTP_200_OK)
+    if query:
+        sps = sps.filter(
+            Q(supplier_product_name__icontains=query)
+            | Q(global_product__global_product_name__icontains=query)
+            | Q(global_product__subcategory__subcategoryname__icontains=query)
+            | Q(global_product__subcategory__maincategory__maincategoryname__icontains=query)
+        )
+    sps = _apply_sort(
+        sps,
+        sort_param,
+        'supplier_product_name',
+        'supplier_product_id',
+        'global_product__subcategory__subcategoryname',
+    )
+
+    page, pagination = _page_queryset(request, sps)
+    result = [_serialize_supplier_product(sp, request) for sp in page.object_list]
+    return Response({'products': result, 'total': pagination['count'], 'pagination': pagination}, status=status.HTTP_200_OK)
 
 
 @api_view(['POST'])
 @parser_classes([MultiPartParser, FormParser, JSONParser])
 def supplier_add_my_product(request):
-    """
-    Create or copy a product into Table 2 (`supplier_catalog_product`):
-      - If `existing_product_id` is passed: copies that Global Pool product into `supplier_catalog_product`
-        with `reference_table_name='global_product'`, `reference_table_id=prod.productid`, storing supplier edits only in Table 2.
-      - Otherwise: atomically inserts into Table 1 (`products` Global Pool) first AND copies immediately into Table 2 (`supplier_catalog_product`).
-    """
+    """Add an existing global product or create a new GlobalProduct (using Maincategory->Subcategory & Unit) and link it under SupplierProducts."""
     if getattr(request.user, 'role', None) not in {'supplier', 'admin'}:
         return Response({'error': 'Not authorized.'}, status=status.HTTP_403_FORBIDDEN)
-    su = _get_supplier_user_for_request(request)
-    if not su:
+    sup = _get_supplier_for_request(request)
+    if not sup:
         return Response({'error': 'Supplier account not found.'}, status=status.HTTP_404_NOT_FOUND)
 
     data = request.data
-    existing_product_id = data.get('existing_product_id') or data.get('global_product_id') or data.get('productid') or data.get('product_id')
-    raw_name = (data.get('supplier_product_name') or data.get('productname') or data.get('product_name') or data.get('name') or '').strip()
-    cat_obj, unit_obj = _resolve_taxonomy_ids(data)
-    has_upload_or_retained = bool(
+    existing_product_id = (
+        data.get('existing_product_id')
+        or data.get('global_product_id')
+        or data.get('productid')
+        or data.get('product_id')
+    )
+    raw_name = (
+        data.get('supplier_product_name')
+        or data.get('productname')
+        or data.get('product_name')
+        or data.get('name')
+        or ''
+    ).strip()
+
+    if len(raw_name) > 200:
+        return Response({'error': 'Product name must be 200 characters or fewer.'}, status=status.HTTP_400_BAD_REQUEST)
+
+    has_upload = bool(
         request.FILES.getlist('productphotopath')
+        or request.FILES.getlist('photopath')
         or request.FILES.getlist('photos')
         or request.FILES.getlist('image')
         or ('retained_images' in data)
@@ -549,317 +604,111 @@ def supplier_add_my_product(request):
     with transaction.atomic():
         if existing_product_id:
             try:
-                prod = Products.objects.select_related('productcategoryid', 'productunitid').get(
-                    productid=int(existing_product_id)
-                )
-            except (Products.DoesNotExist, TypeError, ValueError):
+                gp = GlobalProduct.objects.select_related(
+                    'subcategory', 'subcategory__maincategory', 'unit'
+                ).get(global_product_id=int(existing_product_id))
+            except (GlobalProduct.DoesNotExist, TypeError, ValueError):
                 return Response({'error': 'Selected global product not found.'}, status=status.HTTP_404_NOT_FOUND)
-
-            eff_name = (raw_name or prod.productname)[:150]
-            eff_cat = cat_obj or prod.productcategoryid
-            eff_unit = unit_obj or prod.productunitid
-            eff_photo = _save_uploaded_product_photos(request) if has_upload_or_retained else (str(prod.productphotopath or '').strip() or None)
-
-            sp = SupplierCatalogProduct.objects.filter(
-                supplier_user=su,
-                reference_table_name='global_product',
-                reference_table_id=prod.productid,
-            ).first()
-            if not sp:
-                sp = SupplierCatalogProduct.objects.create(
-                    supplier_user=su,
-                    supplier_product_name=eff_name,
-                    reference_table_name='global_product',
-                    reference_table_id=prod.productid,
-                    category=eff_cat,
-                    unit=eff_unit,
-                    productphotopath=eff_photo,
-                    is_active=True,
-                )
-            else:
-                sp.supplier_product_name = eff_name
-                sp.category = eff_cat
-                sp.unit = eff_unit
-                if has_upload_or_retained:
-                    sp.productphotopath = eff_photo
-                sp.is_active = True
-                sp.save()
+            display_name = (raw_name or gp.global_product_name).strip()
         else:
             if not raw_name:
                 return Response({'error': 'Product name is required.'}, status=status.HTTP_400_BAD_REQUEST)
 
-            uploaded_photo = _save_uploaded_product_photos(request) if has_upload_or_retained else ''
-            prod = Products.objects.filter(productname__iexact=raw_name).first()
-            if prod is None:
-                prod = Products.objects.create(
-                    productname=raw_name[:150],
-                    productcategoryid=cat_obj,
-                    productunitid=unit_obj,
-                    productprice=0,
-                    productphotopath=uploaded_photo or None,
-                    addtype='Global',
+            sub_obj, unit_obj = _resolve_subcategory_and_unit(data)
+            if sub_obj is None:
+                return Response(
+                    {'error': 'Please select a main category and subcategory.'},
+                    status=status.HTTP_400_BAD_REQUEST,
                 )
-            elif uploaded_photo and not prod.productphotopath:
-                prod.productphotopath = uploaded_photo
-                prod.save(update_fields=['productphotopath'])
-
-            eff_photo = uploaded_photo or (str(prod.productphotopath or '').strip() or None)
-            eff_cat = cat_obj or prod.productcategoryid
-            eff_unit = unit_obj or prod.productunitid
-
-            sp = SupplierCatalogProduct.objects.filter(
-                supplier_user=su,
-                reference_table_name='global_product',
-                reference_table_id=prod.productid,
-            ).first()
-            if not sp:
-                sp = SupplierCatalogProduct.objects.create(
-                    supplier_user=su,
-                    supplier_product_name=raw_name[:150],
-                    reference_table_name='global_product',
-                    reference_table_id=prod.productid,
-                    category=eff_cat,
-                    unit=eff_unit,
-                    productphotopath=eff_photo,
-                    is_active=True,
+            if unit_obj is None:
+                return Response(
+                    {'error': 'Please select or enter a unit.'},
+                    status=status.HTTP_400_BAD_REQUEST,
                 )
-            else:
-                sp.supplier_product_name = raw_name[:150]
-                sp.category = eff_cat
-                sp.unit = eff_unit
-                if uploaded_photo:
-                    sp.productphotopath = uploaded_photo
-                sp.is_active = True
-                sp.save()
 
-    return Response(_serialize_supplier_catalog_product(sp, request), status=status.HTTP_201_CREATED)
+            gp = GlobalProduct.objects.filter(
+                global_product_name__iexact=raw_name,
+                subcategory=sub_obj,
+                unit=unit_obj,
+            ).order_by('global_product_id').first()
+            if gp is None:
+                uploaded_photo = _save_uploaded_product_photos(request) if has_upload else ''
+                gp = GlobalProduct.objects.create(
+                    global_product_name=raw_name,
+                    subcategory=sub_obj,
+                    unit=unit_obj,
+                    global_image_path=uploaded_photo or None,
+                    createdat=timezone.now(),
+                )
+            display_name = raw_name
+
+        sp, created = SupplierProducts.objects.get_or_create(
+            supplier=sup,
+            global_product=gp,
+            defaults={'supplier_product_name': display_name},
+        )
+        if not created:
+            return Response(
+                {
+                    'error': 'Already exists in your product catalogue.',
+                    'already_in_catalog': True,
+                    'global_product_id': gp.global_product_id,
+                    'supplier_product_id': sp.supplier_product_id,
+                },
+                status=status.HTTP_409_CONFLICT,
+            )
+
+    return Response(
+        _serialize_supplier_product(sp, request),
+        status=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
+    )
 
 
-@api_view(['PATCH', 'POST', 'DELETE'])
+@api_view(['GET', 'PATCH', 'POST', 'DELETE'])
 @parser_classes([MultiPartParser, FormParser, JSONParser])
 def supplier_update_delete_my_product(request, sp_id):
-    """Update ONLY this supplier's row in `supplier_catalog_product`, or deactivate it."""
+    """Update supplier product display name or delete it from supplier_products."""
     if getattr(request.user, 'role', None) not in {'supplier', 'admin'}:
         return Response({'error': 'Not authorized.'}, status=status.HTTP_403_FORBIDDEN)
-    su = _get_supplier_user_for_request(request)
-    if not su:
+    sup = _get_supplier_for_request(request)
+    if not sup:
         return Response({'error': 'Supplier account not found.'}, status=status.HTTP_404_NOT_FOUND)
 
-    sp = SupplierCatalogProduct.objects.filter(
-        supplier_product_id=sp_id,
-        supplier_user=su,
-    ).first()
+    sp = (
+        SupplierProducts.objects
+        .filter(supplier=sup, supplier_product_id=sp_id)
+        .select_related(
+            'global_product',
+            'global_product__subcategory',
+            'global_product__subcategory__maincategory',
+            'global_product__unit',
+        )
+        .first()
+    )
     if not sp:
         return Response({'error': 'Supplier product not found.'}, status=status.HTTP_404_NOT_FOUND)
 
     if request.method == 'DELETE':
+        removed_id = sp.supplier_product_id
         with transaction.atomic():
-            sp.is_active = False
-            sp.save(update_fields=['is_active', 'updated_at'])
-            CustomerProduct.objects.filter(supplier_product=sp).update(is_active=False)
-        return Response({'success': True}, status=status.HTTP_200_OK)
+            ProductMapping.objects.filter(supplier_product=sp).delete()
+            sp.delete()
+        return Response({'success': True, 'supplier_product_id': removed_id}, status=status.HTTP_200_OK)
 
-    data = request.data
-    new_name = (data.get('supplier_product_name') or data.get('productname') or data.get('product_name') or data.get('name') or '').strip()
+    if request.method == 'GET':
+        return Response(_serialize_supplier_product(sp, request), status=status.HTTP_200_OK)
+
+    new_name = (
+        request.data.get('supplier_product_name')
+        or request.data.get('productname')
+        or request.data.get('product_name')
+        or request.data.get('name')
+        or ''
+    ).strip()
     if new_name:
-        sp.supplier_product_name = new_name[:150]
+        if len(new_name) > 200:
+            return Response({'error': 'Product name must be 200 characters or fewer.'}, status=status.HTTP_400_BAD_REQUEST)
+        sp.supplier_product_name = new_name[:200]
+        sp.save(update_fields=['supplier_product_name'])
 
-    cat_obj, unit_obj = _resolve_taxonomy_ids(data)
-    if cat_obj:
-        sp.category = cat_obj
-    if unit_obj is not None:
-        sp.unit = unit_obj
-
-    has_photo_change = bool(
-        request.FILES.getlist('productphotopath')
-        or request.FILES.getlist('photos')
-        or request.FILES.getlist('image')
-        or ('retained_images' in data)
-    )
-    if has_photo_change:
-        sp.productphotopath = _save_uploaded_product_photos(request) or None
-
-    sp.save()
-    return Response(_serialize_supplier_catalog_product(sp, request), status=status.HTTP_200_OK)
-
-
-@api_view(['GET'])
-def get_supplier_catalog_for_import(request, supplier_id):
-    """Return a supplier's Table 2 catalog + Table 4 `already_imported` state for this customer (company)."""
-    if getattr(request.user, 'role', None) not in {'company', 'admin'}:
-        return Response({'error': 'Not authorized.'}, status=status.HTTP_403_FORBIDDEN)
-
-    company_id = request.user.company_id if request.user.role == 'company' else (
-        request.GET.get('companyid') or request.GET.get('company_id')
-    )
-    try:
-        company_id = int(company_id)
-    except (TypeError, ValueError):
-        return Response({'error': 'A valid company ID is required.'}, status=status.HTTP_400_BAD_REQUEST)
-
-    su, matched_local_qs = _resolve_supplier_user_and_local_suppliers(company_id, supplier_id)
-    if not su and not matched_local_qs.exists():
-        return Response({'error': 'Supplier not found.'}, status=status.HTTP_404_NOT_FOUND)
-
-    csm = None
-    imported_sp_ids = set()
-    if su:
-        csm = CustomerSupplierMap.objects.filter(
-            supplier_user=su,
-            customer_id=company_id,
-        ).first()
-        if csm and csm.status == 'accepted':
-            imported_sp_ids = set(
-                CustomerProduct.objects.filter(
-                    customer_supplier_map=csm,
-                    is_active=True,
-                ).values_list('supplier_product_id', flat=True)
-            )
-
-    master_qs = (
-        SupplierCatalogProduct.objects
-        .filter(supplier_user=su, is_active=True)
-        .select_related('category', 'unit')
-        .order_by('-supplier_product_id')
-        if su
-        else SupplierCatalogProduct.objects.none()
-    )
-
-    products_data = []
-    for sp in master_qs:
-        ser = _serialize_supplier_catalog_product(sp, request)
-        ser['already_imported'] = sp.supplier_product_id in imported_sp_ids
-        products_data.append(ser)
-
-    first_local = matched_local_qs.first()
-    is_connected = bool(
-        (csm and csm.status == 'accepted')
-        or any(s.isconnected == 1 for s in matched_local_qs)
-    )
-    supplier_info = {
-        'supplier_user_id': su.supplieruserid if su else None,
-        'supplier_id': first_local.supplierid if first_local else (su.supplierid_id if su else None),
-        'map_id': csm.map_id if csm else None,
-        'name': (su.suppliername if su and su.suppliername else None) or (first_local.suppliername if first_local else 'Supplier'),
-        'phone': (su.supplieruserphone if su else None) or (first_local.supplierphonenumber if first_local else '') or '',
-        'email': (su.supplieruseremail if su else None) or (first_local.supplieremail if first_local else '') or '',
-        'address': (su.supplieruseraddress if su else None) or (first_local.supplieraddress if first_local else '') or '',
-        'gst_number': (su.supplierusergstnumber if su else None) or (first_local.suppliergst if first_local else '') or '',
-        'location_coordinates': (getattr(su, 'location_coordinates', None) if su else None) or (first_local.location_coordinates if first_local else '') or '',
-        'supplierlogourl': build_supplier_logo_url(su, request) if su else None,
-        'is_connected': is_connected,
-        'total_products': len(products_data),
-        'imported_count': len(imported_sp_ids),
-    }
-
-    return Response({
-        'supplier': supplier_info,
-        'products': products_data,
-    }, status=status.HTTP_200_OK)
-
-
-@api_view(['POST'])
-def import_supplier_products(request, supplier_id):
-    """Import checked Table 2 products into Table 4 (`customer_product`) via Table 3 (`customer_supplier_map`)."""
-    if getattr(request.user, 'role', None) != 'company':
-        return Response({'error': 'Only a company account can import supplier products.'}, status=status.HTTP_403_FORBIDDEN)
-
-    company = Company.objects.filter(companyid=request.user.company_id).first()
-    if not company:
-        return Response({'error': 'Company not found.'}, status=status.HTTP_404_NOT_FOUND)
-
-    su, matched_local_qs = _resolve_supplier_user_and_local_suppliers(company.companyid, supplier_id)
-    if not su:
-        return Response({'error': 'Supplier account not found.'}, status=status.HTTP_404_NOT_FOUND)
-
-    raw_ids = request.data.get('supplier_product_ids')
-    if raw_ids is None:
-        raw_ids = request.data.get('product_ids', [])
-    selected_sp_ids = []
-    for x in (raw_ids or []):
-        try:
-            selected_sp_ids.append(int(x))
-        except (TypeError, ValueError):
-            pass
-
-    with transaction.atomic():
-        csm, local_supplier = _ensure_accepted_map_and_local_supplier(company, su)
-
-        CustomerProduct.objects.filter(customer_supplier_map=csm).update(is_active=False)
-
-        valid_sps = SupplierCatalogProduct.objects.filter(
-            supplier_user=su,
-            is_active=True,
-        ).filter(
-            Q(supplier_product_id__in=selected_sp_ids)
-            | Q(reference_table_name='global_product', reference_table_id__in=selected_sp_ids)
-        )
-
-        imported_count = 0
-        for sp in valid_sps:
-            cp, created = CustomerProduct.objects.get_or_create(
-                customer_supplier_map=csm,
-                supplier_product=sp,
-                defaults={'is_active': True},
-            )
-            if not created and not cp.is_active:
-                cp.is_active = True
-                cp.save(update_fields=['is_active'])
-            imported_count += 1
-
-    return Response({
-        'success': True,
-        'imported_count': imported_count,
-        'map_id': csm.map_id if csm else None,
-        'supplier_id': local_supplier.supplierid if local_supplier else su.supplieruserid,
-    }, status=status.HTTP_200_OK)
-
-
-@api_view(['POST'])
-def disconnect_supplier(request, supplier_id):
-    """Disconnect supplier (`CustomerSupplierMap.status='disconnected'`) and remove Table 4 `CustomerProduct` rows."""
-    if getattr(request.user, 'role', None) != 'company':
-        return Response({'error': 'Only a company account can disconnect suppliers.'}, status=status.HTTP_403_FORBIDDEN)
-
-    company = Company.objects.filter(companyid=request.user.company_id).first()
-    if not company:
-        return Response({'error': 'Company not found.'}, status=status.HTTP_404_NOT_FOUND)
-
-    su, matched_local_qs = _resolve_supplier_user_and_local_suppliers(company.companyid, supplier_id)
-    if not su and not matched_local_qs.exists():
-        return Response({'error': 'Supplier not found.'}, status=status.HTTP_404_NOT_FOUND)
-
-    removed_count = 0
-    with transaction.atomic():
-        matched_local_qs.update(isconnected=0)
-
-        if su:
-            csm = CustomerSupplierMap.objects.filter(supplier_user=su, customer=company).first()
-            if csm:
-                removed_count, _ = CustomerProduct.objects.filter(customer_supplier_map=csm).delete()
-                csm.status = 'disconnected'
-                csm.save(update_fields=['status', 'updated_at'])
-
-            convs = Conversation.objects.filter(
-                company=company,
-                supplier_user=su,
-                conversation_type='supplier',
-            )
-            convs.update(connection_status='disconnected')
-            for conv in convs:
-                ChatMessage.objects.filter(
-                    conversation=conv,
-                    text_content__startswith='[SUPPLIER_CONNECTION_REQUEST]',
-                ).update(order_status='disconnected')
-                ChatMessage.objects.create(
-                    conversation=conv,
-                    sender_type='company',
-                    text_content='[SUPPLIER_DISCONNECTED] Supplier disconnected and imported products were removed.',
-                    order_status='disconnected',
-                )
-
-    return Response({
-        'success': True,
-        'removed_products_count': removed_count,
-        'message': 'Supplier disconnected and imported products removed.',
-    }, status=status.HTTP_200_OK)
+    return Response(_serialize_supplier_product(sp, request), status=status.HTTP_200_OK)
