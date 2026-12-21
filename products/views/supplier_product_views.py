@@ -13,6 +13,7 @@ from rest_framework.response import Response
 
 from ..models import (
     ChatMessage,
+    CompanyImage,
     CompanySupplierMap,
     Conversation,
     GlobalProduct,
@@ -374,6 +375,18 @@ def supplier_dashboard(request, supplier_user_id):
             if b.company and b.company_id not in company_objs:
                 company_objs[b.company_id] = b.company
 
+    first_gallery_by_cid = {}
+    if company_objs:
+        for img_row in (
+            CompanyImage.objects
+            .filter(company_id__in=company_objs.keys())
+            .order_by('id')
+        ):
+            if img_row.company_id not in first_gallery_by_cid:
+                img_url = _build_media_url(img_row.image_path, request)
+                if img_url:
+                    first_gallery_by_cid[img_row.company_id] = img_url
+
     companies_data = []
     total_bills = 0
     total_amount = 0.0
@@ -411,6 +424,10 @@ def supplier_dashboard(request, supplier_user_id):
             'company_name': comp.company_name,
             'company_phone': comp.company_phone or '',
             'company_address': comp.company_address or '',
+            'company_logo_url': (
+                _build_media_url(comp.company_logo_path, request)
+                or first_gallery_by_cid.get(comp.companyid)
+            ),
             'supplier_id': sup.supplierid,
             'company_supplier_map_id': m.company_supplier_map_id if m else None,
             'mapping_id': m.company_supplier_map_id if m else None,

@@ -31,6 +31,7 @@ from ..models import (
     ChatMessage,
     CoinTransaction,
     Company,
+    CompanyImage,
     CompanySupplierMap,
     CompanyUser,
     Conversation,
@@ -136,7 +137,20 @@ def _serialize_message(msg, request=None):
     }
 
 
-def _serialize_conversation(conv, viewer_sender_type='', request=None):
+def _first_company_gallery_map(company_ids, request=None):
+    ids = {cid for cid in company_ids if cid}
+    if not ids:
+        return {}
+    gallery_map = {}
+    for img_row in CompanyImage.objects.filter(company_id__in=ids).order_by('id'):
+        if img_row.company_id not in gallery_map:
+            url = _build_media_url(img_row.image_path, request)
+            if url:
+                gallery_map[img_row.company_id] = url
+    return gallery_map
+
+
+def _serialize_conversation(conv, viewer_sender_type='', request=None, gallery_map=None):
     last_msg = conv.messages.order_by('-id').first()
     if last_msg:
         if (last_msg.text_content or '').strip():
@@ -171,6 +185,15 @@ def _serialize_conversation(conv, viewer_sender_type='', request=None):
     su = conv.supplier_user
     exe = conv.executive
 
+    comp_logo_url = _build_media_url(comp.company_logo_path if comp else '', request)
+    if not comp_logo_url and conv.company_id:
+        if gallery_map is not None:
+            comp_logo_url = gallery_map.get(conv.company_id)
+        else:
+            first_img = CompanyImage.objects.filter(company_id=conv.company_id).order_by('id').first()
+            if first_img:
+                comp_logo_url = _build_media_url(first_img.image_path, request)
+
     return {
         'id': conv.id,
         'conversation_id': conv.id,
@@ -178,7 +201,7 @@ def _serialize_conversation(conv, viewer_sender_type='', request=None):
         'companyid': conv.company_id,
         'company_name': comp.company_name if comp else '',
         'company_phone': comp.company_phone if comp else '',
-        'company_logo_url': _build_media_url(comp.company_logo_path if comp else '', request),
+        'company_logo_url': comp_logo_url,
         'enduser_id': conv.end_user_id,
         'enduser_name': eu.end_user_name if eu else '',
         'enduser_phone': eu.end_user_phone if eu else '',
@@ -186,10 +209,12 @@ def _serialize_conversation(conv, viewer_sender_type='', request=None):
         'supplier_user_id': conv.supplier_user_id,
         'supplier_name': sup.supplier_name if sup else (su.supplier_user_name if su else ''),
         'supplier_phone': sup.supplier_phone if sup else '',
+        'supplier_logo_url': _build_media_url(sup.supplier_logo_path if sup else '', request),
         'executive_id': conv.executive_id,
         'executive_name': exe.executive_name if exe else '',
         'conversation_type': conv.conversation_type,
         'is_supplier_conv': conv.conversation_type == 'supplier',
+        'is_direct_supplier_conv': conv.conversation_type == 'supplier',
         'connection_status': conv.connection_status,
         'is_accepted': is_accepted,
         'trusted_customer': bool(getattr(conv, 'trusted_customer', False)),
@@ -215,8 +240,9 @@ def company_conversations_list(request, company_id):
     role = getattr(request.user, 'role', None)
     if role not in {'company', 'admin'} or (role == 'company' and getattr(request.user, 'company_id', None) != company_id):
         return Response({'error': 'Not authorized.'}, status=status.HTTP_403_FORBIDDEN)
-    convs = _conv_base_qs().filter(company_id=company_id).exclude(conversation_type='executive').order_by('-updated_at')
-    return Response([_serialize_conversation(c, 'company', request) for c in convs], status=status.HTTP_200_OK)
+    convs = list(_conv_base_qs().filter(company_id=company_id).exclude(conversation_type='executive').order_by('-updated_at'))
+    gmap = _first_company_gallery_map([c.company_id for c in convs], request)
+    return Response([_serialize_conversation(c, 'company', request, gallery_map=gmap) for c in convs], status=status.HTTP_200_OK)
 
 
 @api_view(['GET'])
@@ -224,8 +250,9 @@ def company_executive_conversations_list(request, company_id):
     role = getattr(request.user, 'role', None)
     if role not in {'company', 'admin'} or (role == 'company' and getattr(request.user, 'company_id', None) != company_id):
         return Response({'error': 'Not authorized.'}, status=status.HTTP_403_FORBIDDEN)
-    convs = _conv_base_qs().filter(company_id=company_id, conversation_type='executive').order_by('-updated_at')
-    return Response([_serialize_conversation(c, 'company', request) for c in convs], status=status.HTTP_200_OK)
+    convs = list(_conv_base_qs().filter(company_id=company_id, conversation_type='executive').order_by('-updated_at'))
+    gmap = _first_company_gallery_map([c.company_id for c in convs], request)
+    return Response([_serialize_conversation(c, 'company', request, gallery_map=gmap) for c in convs], status=status.HTTP_200_OK)
 
 
 @api_view(['GET'])
@@ -233,8 +260,9 @@ def enduser_conversations_list(request, enduser_id):
     role = getattr(request.user, 'role', None)
     if role not in {'enduser', 'admin'} or (role == 'enduser' and getattr(request.user, 'user_id', None) != enduser_id):
         return Response({'error': 'Not authorized.'}, status=status.HTTP_403_FORBIDDEN)
-    convs = _conv_base_qs().filter(end_user_id=enduser_id).order_by('-updated_at')
-    return Response([_serialize_conversation(c, 'enduser', request) for c in convs], status=status.HTTP_200_OK)
+    convs = list(_conv_base_qs().filter(end_user_id=enduser_id).order_by('-updated_at'))
+    gmap = _first_company_gallery_map([c.company_id for c in convs], request)
+    return Response([_serialize_conversation(c, 'enduser', request, gallery_map=gmap) for c in convs], status=status.HTTP_200_OK)
 
 
 @api_view(['GET'])
@@ -251,12 +279,13 @@ def supplier_direct_conversations_list(request, supplier_user_id):
         or (claim_su_id and claim_su_id == supplier_user_id)
     ):
         return Response({'error': 'Not authorized.'}, status=status.HTTP_403_FORBIDDEN)
-    convs = (
+    convs = list(
         _conv_base_qs()
         .filter(Q(supplier_user_id=supplier_user_id) | Q(supplier_id=sup_id))
         .order_by('-updated_at')
     )
-    return Response([_serialize_conversation(c, 'supplier', request) for c in convs], status=status.HTTP_200_OK)
+    gmap = _first_company_gallery_map([c.company_id for c in convs], request)
+    return Response([_serialize_conversation(c, 'supplier', request, gallery_map=gmap) for c in convs], status=status.HTTP_200_OK)
 
 
 @api_view(['GET'])
@@ -264,8 +293,9 @@ def executive_conversations_list(request, executive_id):
     role = getattr(request.user, 'role', None)
     if role not in {'executive', 'admin'} or (role == 'executive' and getattr(request.user, 'executive_id', None) != executive_id):
         return Response({'error': 'Not authorized.'}, status=status.HTTP_403_FORBIDDEN)
-    convs = _conv_base_qs().filter(executive_id=executive_id).order_by('-updated_at')
-    return Response([_serialize_conversation(c, 'executive', request) for c in convs], status=status.HTTP_200_OK)
+    convs = list(_conv_base_qs().filter(executive_id=executive_id).order_by('-updated_at'))
+    gmap = _first_company_gallery_map([c.company_id for c in convs], request)
+    return Response([_serialize_conversation(c, 'executive', request, gallery_map=gmap) for c in convs], status=status.HTTP_200_OK)
 
 
 @api_view(['GET'])

@@ -1,3 +1,4 @@
+
 import csv
 import io
 import json
@@ -20,6 +21,7 @@ from ..fcm_utils import _safe_log, send_push_to_user
 from ..models import (
     Commitment,
     Company,
+    CompanyImage,
     CompanySupplierMap,
     CompanyUser,
     Customer,
@@ -32,7 +34,7 @@ from ..models import (
     SupplierBill,
     SupplierUser,
 )
-from .supplier_product_views import _get_supplier_for_request
+from .supplier_product_views import _build_media_url, _get_supplier_for_request
 
 
 def is_note_entry(entry_type):
@@ -335,6 +337,19 @@ def supplier_bills(request, supplier_user_id):
     for b in bills:
         by_company.setdefault(b.company_id, []).append(b)
 
+    first_gallery_by_cid = {}
+    cids_to_lookup = [cid for cid in by_company.keys() if cid]
+    if cids_to_lookup:
+        for img_row in (
+            CompanyImage.objects
+            .filter(company_id__in=cids_to_lookup)
+            .order_by('id')
+        ):
+            if img_row.company_id not in first_gallery_by_cid:
+                img_url = _build_media_url(img_row.image_path, request)
+                if img_url:
+                    first_gallery_by_cid[img_row.company_id] = img_url
+
     result = []
     for cid, c_bills in by_company.items():
         s_purchases = [b for b in c_bills if not is_note_entry(b.supplierbilltype) and not is_payment_entry(b.supplierbilltype, b.supplierbillno)]
@@ -400,6 +415,11 @@ def supplier_bills(request, supplier_user_id):
                 'company_email': '',
                 'company_gst': (comp.company_gst or '') if comp else '',
                 'company_address': (comp.company_address or '') if comp else '',
+                'company_logo_url': (
+                    (_build_media_url(comp.company_logo_path, request) if comp else None)
+                    or first_gallery_by_cid.get(comp.companyid if comp else cid)
+                    or ''
+                ),
                 'payments': matched_payments,
             })
 
@@ -424,6 +444,11 @@ def supplier_bills(request, supplier_user_id):
                 'company_email': '',
                 'company_gst': '',
                 'company_address': '',
+                'company_logo_url': (
+                    (_build_media_url(comp.company_logo_path, request) if comp else None)
+                    or first_gallery_by_cid.get(comp.companyid if comp else cid)
+                    or ''
+                ),
                 'payments': [],
             })
 

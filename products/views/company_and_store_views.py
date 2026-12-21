@@ -1089,7 +1089,7 @@ def respond_supplier_connection_request(request, conversation_id):
 
 @api_view(['GET'])
 def supplier_catalog_for_import(request, supplier_identifier):
-    """Return supplier catalog with already_imported status from product_mapping."""
+    """Return supplier catalog with already_imported status (or read-only preview if not connected)."""
     comp, err_resp = _resolve_company_for_request(request)
     if err_resp:
         return err_resp
@@ -1098,17 +1098,28 @@ def supplier_catalog_for_import(request, supplier_identifier):
     if not sup:
         return Response({'error': 'Supplier not found.'}, status=status.HTTP_404_NOT_FOUND)
 
+    is_preview = str(request.query_params.get('preview') or '').strip().lower() in {'1', 'true', 'yes'}
+
     mapping = (
         CompanySupplierMap.objects
         .filter(company=comp, supplier=sup, is_active=True)
         .order_by('-company_supplier_map_id')
         .first()
     )
-    if not mapping:
+    if not mapping and not is_preview:
         return Response(
             {'error': 'You are not connected with this supplier.'},
             status=status.HTTP_403_FORBIDDEN,
         )
+
+    is_connected = mapping is not None
+    if is_connected:
+        conn_status = 'accepted'
+    else:
+        has_pending = Conversation.objects.filter(
+            company=comp, supplier=sup, conversation_type='supplier', connection_status='pending'
+        ).exists()
+        conn_status = 'pending' if has_pending else 'none'
 
     company_pms = list(
         ProductMapping.objects
@@ -1118,7 +1129,7 @@ def supplier_catalog_for_import(request, supplier_identifier):
     existing_pm_by_sp = {}
     company_gp_map = {}
     for pm in company_pms:
-        if pm.company_supplier_map_id == mapping.company_supplier_map_id:
+        if mapping and pm.company_supplier_map_id == mapping.company_supplier_map_id:
             existing_pm_by_sp[pm.supplier_product_id] = pm
         gp_id = pm.supplier_product.global_product_id if pm.supplier_product else None
         if gp_id:
@@ -1126,7 +1137,8 @@ def supplier_catalog_for_import(request, supplier_identifier):
 
     sort_param = request.query_params.get('sort') or 'name_asc'
     exclude_existing = str(request.query_params.get('exclude_existing') or '').strip().lower() in {'1', 'true', 'yes'}
-    sps_qs = SupplierProducts.objects.filter(supplier=sup).select_related(
+    base_qs = SupplierProducts.objects.filter(supplier=sup)
+    sps_qs = base_qs.select_related(
         'global_product',
         'global_product__subcategory',
         'global_product__subcategory__maincategory',
@@ -1145,6 +1157,7 @@ def supplier_catalog_for_import(request, supplier_identifier):
         'global_product__subcategory__subcategoryname',
     )
     page, pagination = _page_queryset(request, sps_qs, page_size=100)
+    total_catalog_count = base_qs.count() if exclude_existing else pagination.get('count', 0)
 
     products = []
     for sp in page.object_list:
@@ -1193,7 +1206,7 @@ def supplier_catalog_for_import(request, supplier_identifier):
             ),
             'mapping_product_id': pm_id,
             'product_map_id': pm_id,
-            'selectable': not duplicate_global,
+            'selectable': is_connected and not duplicate_global,
             'catalog_status_confirmed': True,
         })
 
@@ -1209,8 +1222,14 @@ def supplier_catalog_for_import(request, supplier_identifier):
                 'gst_number': sup.supplier_gst or '',
                 'location_coordinates': sup.supplier_coordinates or '',
                 'supplierlogourl': _build_media_url(sup.supplier_logo_path, request) or '',
+                'is_connected': is_connected,
+                'connection_status': conn_status,
+                'total_products': total_catalog_count,
+                'imported_count': len(existing_pm_by_sp),
             },
-            'mapping_id': mapping.company_supplier_map_id,
+            'is_connected': is_connected,
+            'connection_status': conn_status,
+            'mapping_id': mapping.company_supplier_map_id if mapping else None,
             'products': products,
             'pagination': pagination,
         },

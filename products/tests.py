@@ -697,6 +697,84 @@ class CompanyStorefrontAndEndUserApiTests(SimpleTestCase):
         self.assertEqual(del_res.data['images'], [])
         mock_del_file.assert_called_with('company_images/img1.jpg')
 
+    @patch('products.views.company_and_store_views._page_queryset')
+    @patch('products.views.company_and_store_views.SupplierProducts.objects.filter')
+    @patch('products.views.company_and_store_views.ProductMapping.objects.filter')
+    @patch('products.views.company_and_store_views.Conversation.objects.filter')
+    @patch('products.views.company_and_store_views.CompanySupplierMap.objects.filter')
+    @patch('products.views.company_and_store_views._resolve_supplier_by_identifier')
+    @patch('products.views.company_and_store_views._resolve_company_for_request')
+    def test_catalog_for_import_preview_and_connected_metadata(
+        self,
+        mock_resolve_comp,
+        mock_resolve_sup,
+        mock_map_filter,
+        mock_conv_filter,
+        mock_pm_filter,
+        mock_sp_filter,
+        mock_page_qs,
+    ):
+        comp = SimpleNamespace(companyid=1, company_name='Bastian Stores')
+        sup = SimpleNamespace(
+            supplierid=1,
+            supplier_name='ajilsup',
+            supplier_phone='8745896321',
+            supplier_address='pengamuck',
+            supplier_gst='',
+            supplier_coordinates='',
+            supplier_logo_path='',
+        )
+        su = SimpleNamespace(supplier_user_id=10, supplier=sup)
+        mock_resolve_comp.return_value = (comp, None)
+        mock_resolve_sup.return_value = (sup, su)
+        mock_pm_filter.return_value.select_related.return_value = []
+
+        sub = SimpleNamespace(
+            subcategoryid=5,
+            subcategoryname='Cake',
+            maincategory=SimpleNamespace(maincategoryid=1, maincategoryname='Bakery'),
+        )
+        gp = SimpleNamespace(
+            global_product_id=100,
+            global_product_name='Black Forest',
+            subcategory=sub,
+            unit=SimpleNamespace(unitid=1, unitname='Kg'),
+            global_image_path='',
+        )
+        sp = SimpleNamespace(supplier_product_id=50, global_product=gp, supplier_product_name='Black Forest 1Kg')
+        mock_sp_qs = mock_sp_filter.return_value
+        mock_sp_qs.count.return_value = 1
+        mock_sp_qs.select_related.return_value.order_by.return_value = [sp]
+        mock_page_qs.return_value = (
+            SimpleNamespace(object_list=[sp]),
+            {'page': 1, 'page_size': 100, 'count': 1, 'total_pages': 1},
+        )
+
+        # Not connected without preview -> 403
+        mock_map_filter.return_value.order_by.return_value.first.return_value = None
+        blocked = self._company_client().get('/api/supplier/10/catalog-for-import/')
+        self.assertEqual(blocked.status_code, 403)
+
+        # Not connected with preview=1 -> 200 read-only preview
+        mock_conv_filter.return_value.exists.return_value = False
+        prev_res = self._company_client().get('/api/supplier/10/catalog-for-import/?preview=1')
+        self.assertEqual(prev_res.status_code, 200)
+        self.assertFalse(prev_res.data['is_connected'])
+        self.assertFalse(prev_res.data['supplier']['is_connected'])
+        self.assertEqual(prev_res.data['supplier']['total_products'], 1)
+        self.assertFalse(prev_res.data['products'][0]['selectable'])
+
+        # Connected -> 200 with is_connected=True and imported_count
+        mapping = SimpleNamespace(company_supplier_map_id=7, company=comp, supplier=sup, is_active=True)
+        mock_map_filter.return_value.order_by.return_value.first.return_value = mapping
+        conn_res = self._company_client().get('/api/supplier/10/catalog-for-import/?preview=1')
+        self.assertEqual(conn_res.status_code, 200)
+        self.assertTrue(conn_res.data['is_connected'])
+        self.assertTrue(conn_res.data['supplier']['is_connected'])
+        self.assertEqual(conn_res.data['supplier']['connection_status'], 'accepted')
+        self.assertEqual(conn_res.data['supplier']['total_products'], 1)
+        self.assertTrue(conn_res.data['products'][0]['selectable'])
+
 
 class DueDateExtensionApiTests(SimpleTestCase):
     def _client(self, role='company', user_id=1, company_id=1, supplier_id=None, executive_id=None):
