@@ -177,6 +177,9 @@ def _serialize_product_mapping(pm, request=None):
     sup = mapping.supplier if mapping else None
     sub_name = sub.subcategoryname if sub else ''
     main_name = main.maincategoryname if main else ''
+    sup_name = sp.supplier_product_name if sp else ''
+    custom_name = (getattr(pm, 'company_product_name', None) or '').strip()
+    display_name = custom_name or sup_name
 
     return {
         'id': pm.product_map_id,
@@ -189,7 +192,9 @@ def _serialize_product_mapping(pm, request=None):
         'company_supplier_map_id': mapping.company_supplier_map_id if mapping else None,
         'customer_supplier_map_id': mapping.company_supplier_map_id if mapping else None,
         'global_product_id': gp.global_product_id if gp else None,
-        'productname': sp.supplier_product_name if sp else '',
+        'productname': display_name,
+        'company_product_name': display_name,
+        'supplier_product_name': sup_name,
         'maincategoryid': main.maincategoryid if main else None,
         'maincategoryname': main_name,
         'subcategoryid': sub.subcategoryid if sub else None,
@@ -797,12 +802,45 @@ def _remove_company_product_mapping(comp, pm_id):
     return removed_id
 
 
-@api_view(['DELETE'])
+@api_view(['PUT', 'PATCH', 'DELETE'])
 def company_remove_product(request, mp_id):
-    """Remove an imported product mapping from product_mapping."""
+    """Update company_product_name or remove an imported product mapping from product_mapping."""
     comp, err_resp = _resolve_company_for_request(request)
     if err_resp:
         return err_resp
+
+    if request.method in {'PUT', 'PATCH'}:
+        pm = (
+            ProductMapping.objects
+            .select_related(
+                'company_supplier_map',
+                'company_supplier_map__company',
+                'company_supplier_map__supplier',
+                'supplier_product',
+                'supplier_product__global_product',
+                'supplier_product__global_product__subcategory',
+                'supplier_product__global_product__subcategory__maincategory',
+                'supplier_product__global_product__unit',
+            )
+            .filter(product_map_id=mp_id, company_supplier_map__company=comp)
+            .first()
+        )
+        if not pm:
+            return Response({'error': 'Product mapping not found.'}, status=status.HTTP_404_NOT_FOUND)
+        new_name = (
+            request.data.get('company_product_name')
+            or request.data.get('productname')
+            or request.data.get('name')
+            or ''
+        ).strip()
+        if not new_name:
+            return Response({'error': 'Company product name is required.'}, status=status.HTTP_400_BAD_REQUEST)
+        pm.company_product_name = new_name[:200]
+        pm.save(update_fields=['company_product_name'])
+        payload = _serialize_product_mapping(pm, request=request)
+        payload['success'] = True
+        return Response(payload, status=status.HTTP_200_OK)
+
     removed_id = _remove_company_product_mapping(comp, mp_id)
     if removed_id is None:
         return Response({'error': 'Product mapping not found.'}, status=status.HTTP_404_NOT_FOUND)
@@ -1312,6 +1350,7 @@ def import_supplier_products(request, supplier_identifier):
             ProductMapping.objects.get_or_create(
                 company_supplier_map=mapping,
                 supplier_product=sp,
+                defaults={'company_product_name': sp.supplier_product_name},
             )
             existing_sp_in_mapping.add(sp.supplier_product_id)
             if gp_id:

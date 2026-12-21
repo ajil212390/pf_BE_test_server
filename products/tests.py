@@ -1,7 +1,7 @@
 from contextlib import nullcontext
 from datetime import date, datetime, timedelta
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from django.contrib.auth.hashers import check_password, make_password
 from django.core.files.uploadedfile import SimpleUploadedFile
@@ -560,7 +560,54 @@ class CompanyStorefrontAndEndUserApiTests(SimpleTestCase):
         self.assertEqual(res.data['imported_count'], 1)
         self.assertEqual(res.data['skipped_count'], 0)
         mock_sp_filter.assert_called_once_with(supplier=sup, supplier_product_id__in=[55])
-        mock_pm_goc.assert_called_once_with(company_supplier_map=mapping, supplier_product=sp)
+        mock_pm_goc.assert_called_once_with(
+            company_supplier_map=mapping,
+            supplier_product=sp,
+            defaults={'company_product_name': 'Milma Milk'},
+        )
+
+    @patch('products.views.company_and_store_views.ProductMapping.objects.select_related')
+    @patch('products.views.company_and_store_views._resolve_company_for_request')
+    def test_company_update_product_mapping_name(self, mock_resolve_comp, mock_pm_sr):
+        comp = SimpleNamespace(companyid=1, company_name='Bastian Stores', company_phone='999')
+        sup = SimpleNamespace(supplierid=1, supplier_name='Milma')
+        main = SimpleNamespace(maincategoryid=1, maincategoryname='Dairy')
+        sub = SimpleNamespace(subcategoryid=2, subcategoryname='Milk', maincategory=main)
+        unit = SimpleNamespace(unitid=1, unitname='Ltr')
+        gp = SimpleNamespace(global_product_id=10, subcategory=sub, unit=unit, global_image_path='')
+        sp = SimpleNamespace(supplier_product_id=55, supplier_product_name='Milma Milk', global_product=gp)
+        mapping = SimpleNamespace(company_supplier_map_id=1, company=comp, supplier=sup, is_active=True)
+
+        pm = SimpleNamespace(
+            product_map_id=77,
+            supplier_product=sp,
+            company_supplier_map=mapping,
+            company_product_name='Milma Milk',
+            save=MagicMock(),
+        )
+        mock_resolve_comp.return_value = (comp, None)
+        mock_pm_sr.return_value.filter.return_value.first.return_value = pm
+
+        bad_res = self._company_client().patch(
+            '/api/company/products/77/',
+            {'company_product_name': '   '},
+            format='json',
+        )
+        self.assertEqual(bad_res.status_code, 400)
+        pm.save.assert_not_called()
+
+        res = self._company_client().patch(
+            '/api/company/products/77/',
+            {'company_product_name': 'Bastian Special Milk 1L'},
+            format='json',
+        )
+        self.assertEqual(res.status_code, 200)
+        self.assertTrue(res.data['success'])
+        self.assertEqual(res.data['company_product_name'], 'Bastian Special Milk 1L')
+        self.assertEqual(res.data['productname'], 'Bastian Special Milk 1L')
+        self.assertEqual(res.data['supplier_product_name'], 'Milma Milk')
+        self.assertEqual(pm.company_product_name, 'Bastian Special Milk 1L')
+        pm.save.assert_called_once_with(update_fields=['company_product_name'])
 
     @patch('products.views.company_and_store_views.transaction.atomic', side_effect=lambda: nullcontext())
     @patch('products.views.company_and_store_views.ProductMapping.objects.get_or_create')

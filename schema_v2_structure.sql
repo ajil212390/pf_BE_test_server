@@ -396,6 +396,7 @@ CREATE TABLE `product_mapping` (
   `product_map_id` int NOT NULL AUTO_INCREMENT,
   `supplier_product_id` int NOT NULL,
   `company_supplier_map_id` int NOT NULL,
+  `company_product_name` varchar(200) DEFAULT NULL,
   PRIMARY KEY (`product_map_id`),
   UNIQUE KEY `uq_pm_map_sp` (`company_supplier_map_id`,`supplier_product_id`),
   KEY `supplier_product_id` (`supplier_product_id`),

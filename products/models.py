@@ -172,6 +172,12 @@ class ProductMapping(models.Model):
         blank=True,
         db_column='company_supplier_map_id',
     )
+    company_product_name = models.CharField(
+        max_length=200,
+        null=True,
+        blank=True,
+        db_column='company_product_name',
+    )
 
     class Meta:
         managed = False
