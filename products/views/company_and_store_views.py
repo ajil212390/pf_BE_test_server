@@ -890,6 +890,10 @@ def available_suppliers_list(request):
             company=comp, conversation_type='supplier', connection_status='pending'
         ).values_list('supplier_id', flat=True)
     )
+    conv_id_by_sup = {}
+    for c in Conversation.objects.filter(company=comp, conversation_type='supplier').order_by('id'):
+        if c.supplier_id:
+            conv_id_by_sup[c.supplier_id] = c.id
 
     result = []
     for s in suppliers:
@@ -901,19 +905,23 @@ def available_suppliers_list(request):
             conn_status = 'pending'
         else:
             conn_status = 'none'
+        logo_url = _build_media_url(s.supplier_logo_path, request) or ''
         result.append({
             'id': su_id,
             'supplier_id': s.supplierid,
             'supplier_user_id': su_id,
             'name': s.supplier_name,
+            'supplier_name': s.supplier_name,
             'phone': s.supplier_phone or '',
             'address': s.supplier_address or '',
             'gst_number': s.supplier_gst or '',
             'location': s.supplier_coordinates or '',
-            'supplierlogourl': _build_media_url(s.supplier_logo_path, request) or '',
+            'supplierlogourl': logo_url,
+            'supplier_logo_url': logo_url,
             'products_count': product_counts.get(s.supplierid, 0),
             'is_connected': active_map is not None,
             'connection_status': conn_status,
+            'conversation_id': conv_id_by_sup.get(s.supplierid),
             'mapping_id': active_map.company_supplier_map_id if active_map else None,
         })
 
@@ -1088,10 +1096,11 @@ def respond_supplier_connection_request(request, conversation_id):
         conv.connection_status = new_status
         conv.save(update_fields=['connection_status', 'updated_at'])
 
+        # Remove the pending request card so the chat shows only the final response card
         ChatMessage.objects.filter(
             conversation=conv,
             text_content__startswith='[SUPPLIER_CONNECTION_REQUEST]',
-        ).update(order_status=new_status)
+        ).delete()
 
         sup_label = sup.supplier_name or 'Supplier'
         status_text = (

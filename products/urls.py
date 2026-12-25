@@ -76,6 +76,7 @@ from .views import (
     update_company_view,
     update_fcm_token,
     update_order_status_view,
+    update_supplier_profile_view,
     upload_supplier_bills_excel,
     verify_and_extend_view,
 )
@@ -92,6 +93,7 @@ urlpatterns = [
     path('companies/', companies_list),
     path('companies/<int:company_id>/', company_detail),
     path('update-company/', update_company_view),
+    path('update-supplier-profile/', update_supplier_profile_view),
     path('companycategories/', company_categories_list),
     path('company/images/', company_images_view),
     path('company/images/<int:image_id>/', company_image_delete_view),

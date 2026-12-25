@@ -729,3 +729,143 @@ def supplier_update_delete_my_product(request, sp_id):
         sp.save(update_fields=['supplier_product_name'])
 
     return Response(_serialize_supplier_product(sp, request), status=status.HTTP_200_OK)
+
+
+def _save_supplier_media_file(file_obj, subdir='supplier_logos'):
+    raw_name = str(getattr(file_obj, 'name', '') or '')
+    ext = raw_name.rsplit('.', 1)[-1].lower() if '.' in raw_name else 'jpg'
+    if not ext.isalnum() or len(ext) > 8:
+        ext = 'jpg'
+    filename = f"{subdir}/{uuid.uuid4().hex}.{ext}"
+    return default_storage.save(filename, file_obj)
+
+
+def _delete_supplier_media_quietly(raw_path):
+    path = str(raw_path or '').strip()
+    if not path or path.startswith('http://') or path.startswith('https://'):
+        return
+    if '/media/' in path:
+        path = path.split('/media/', 1)[1]
+    try:
+        if default_storage.exists(path):
+            default_storage.delete(path)
+    except Exception:
+        pass
+
+
+def _serialize_supplier_profile(sup, su=None, request=None):
+    logo_url = _build_media_url(sup.supplier_logo_path, request)
+    return {
+        'id': sup.supplierid,
+        'supplierid': sup.supplierid,
+        'supplier_id': sup.supplierid,
+        'supplieruserid': su.supplier_user_id if su else None,
+        'supplier_user_id': su.supplier_user_id if su else None,
+        'supplierusername': su.supplier_user_name if su else '',
+        'suppliername': sup.supplier_name or '',
+        'supplier_name': sup.supplier_name or '',
+        'supplieruserphone': sup.supplier_phone or '',
+        'supplieruseremail': '',
+        'supplieruseraddress': sup.supplier_address or '',
+        'supplierusergstnumber': sup.supplier_gst or '',
+        'supplierlogourl': logo_url or '',
+        'supplier_logo_url': logo_url or '',
+        'coins_balance': sup.coins_balance or 0,
+        'premium_tokens_balance': sup.premium_tokens_balance or 0,
+    }
+
+
+@api_view(['GET', 'POST'])
+@parser_classes([MultiPartParser, FormParser, JSONParser])
+def update_supplier_profile_view(request):
+    """Fetch or update the logged-in supplier profile fields and/or profile logo."""
+    role = getattr(request.user, 'role', None)
+    if role not in {'supplier', 'admin'}:
+        return Response({'error': 'Not authorized.'}, status=status.HTTP_403_FORBIDDEN)
+
+    if role == 'supplier':
+        raw_suid = (
+            request.query_params.get('supplier_user_id')
+            or request.data.get('supplier_user_id')
+            or request.data.get('supplieruserid')
+        )
+        if raw_suid is not None and str(raw_suid).strip() != '':
+            try:
+                req_suid = int(raw_suid)
+            except (TypeError, ValueError):
+                req_suid = None
+            allowed_ids = {
+                getattr(request.user, 'supplier_user_id', None),
+                getattr(request.user, 'supplier_id', None),
+                getattr(request.user, 'user_id', None),
+            }
+            if req_suid is not None and req_suid not in allowed_ids:
+                return Response({'error': 'Not authorized for this supplier.'}, status=status.HTTP_403_FORBIDDEN)
+
+    sup = _get_supplier_for_request(request)
+    if not sup:
+        return Response({'error': 'Supplier profile not found.'}, status=status.HTTP_404_NOT_FOUND)
+
+    su = None
+    if getattr(request.user, 'supplier_user_id', None):
+        su = SupplierUser.objects.filter(
+            supplier_user_id=request.user.supplier_user_id,
+            supplier=sup,
+        ).first()
+    if not su:
+        su = SupplierUser.objects.filter(supplier=sup).order_by('supplier_user_id').first()
+
+    if request.method == 'GET':
+        return Response(_serialize_supplier_profile(sup, su=su, request=request), status=status.HTTP_200_OK)
+
+    data = request.data
+    update_fields = []
+
+    name_val = (data.get('suppliername') or data.get('supplier_name') or '').strip()
+    if name_val:
+        sup.supplier_name = name_val[:200]
+        update_fields.append('supplier_name')
+
+    phone_val = data.get('supplieruserphone') if 'supplieruserphone' in data else data.get('supplier_phone')
+    if phone_val is not None and str(phone_val).strip():
+        sup.supplier_phone = str(phone_val).strip()[:200]
+        update_fields.append('supplier_phone')
+
+    addr_val = data.get('supplieruseraddress') if 'supplieruseraddress' in data else data.get('supplier_address')
+    if addr_val is not None:
+        sup.supplier_address = str(addr_val).strip()[:200] or None
+        update_fields.append('supplier_address')
+
+    gst_val = data.get('supplierusergstnumber') if 'supplierusergstnumber' in data else data.get('supplier_gst')
+    if gst_val is not None:
+        sup.supplier_gst = str(gst_val).strip()[:200] or None
+        update_fields.append('supplier_gst')
+
+    remove_flag = str(data.get('remove_logo') or '').strip().lower() in {'true', '1', 'yes'}
+    uploaded_logo = (
+        request.FILES.get('supplierlogo')
+        or request.FILES.get('logo')
+        or request.FILES.get('supplier_logo')
+        or request.FILES.get('image')
+    )
+
+    if uploaded_logo is not None:
+        old_logo = sup.supplier_logo_path
+        saved_path = _save_supplier_media_file(uploaded_logo, 'supplier_logos')
+        sup.supplier_logo_path = saved_path
+        update_fields.append('supplier_logo_path')
+        if old_logo and old_logo != saved_path:
+            _delete_supplier_media_quietly(old_logo)
+    elif remove_flag:
+        old_logo = sup.supplier_logo_path
+        sup.supplier_logo_path = None
+        update_fields.append('supplier_logo_path')
+        if old_logo:
+            _delete_supplier_media_quietly(old_logo)
+
+    if update_fields:
+        sup.save(update_fields=list(dict.fromkeys(update_fields)))
+
+    payload = _serialize_supplier_profile(sup, su=su, request=request)
+    payload['success'] = True
+    return Response(payload, status=status.HTTP_200_OK)

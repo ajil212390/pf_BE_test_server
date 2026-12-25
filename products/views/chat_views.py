@@ -194,27 +194,50 @@ def _serialize_conversation(conv, viewer_sender_type='', request=None, gallery_m
             if first_img:
                 comp_logo_url = _build_media_url(first_img.image_path, request)
 
+    sup_name = (
+        (sup.supplier_name if sup and sup.supplier_name else '')
+        or (su.supplier_user_name if su and su.supplier_user_name else '')
+        or ('Supplier' if conv.conversation_type == 'supplier' else '')
+    )
+    comp_name = comp.company_name if comp else ''
+    eu_name = eu.end_user_name if eu else ''
+    exe_name = exe.executive_name if exe else ''
+
+    if viewer_sender_type == 'company':
+        if conv.conversation_type == 'supplier':
+            display_name = sup_name
+        elif conv.conversation_type == 'executive':
+            display_name = exe_name or sup_name
+        else:
+            display_name = eu_name
+    elif viewer_sender_type in {'supplier', 'enduser', 'executive'}:
+        display_name = comp_name
+    else:
+        display_name = eu_name or sup_name or exe_name or comp_name
+
     return {
         'id': conv.id,
         'conversation_id': conv.id,
+        'name': display_name,
         'company_id': conv.company_id,
         'companyid': conv.company_id,
-        'company_name': comp.company_name if comp else '',
+        'company_name': comp_name,
         'company_phone': comp.company_phone if comp else '',
         'company_logo_url': comp_logo_url,
         'enduser_id': conv.end_user_id,
-        'enduser_name': eu.end_user_name if eu else '',
+        'enduser_name': eu_name,
         'enduser_phone': eu.end_user_phone if eu else '',
         'supplier_id': sup.supplierid if sup else conv.supplier_id,
         'supplier_user_id': conv.supplier_user_id,
-        'supplier_name': sup.supplier_name if sup else (su.supplier_user_name if su else ''),
+        'supplier_name': sup_name,
         'supplier_phone': sup.supplier_phone if sup else '',
         'supplier_logo_url': _build_media_url(sup.supplier_logo_path if sup else '', request),
         'executive_id': conv.executive_id,
-        'executive_name': exe.executive_name if exe else '',
+        'executive_name': exe_name,
         'conversation_type': conv.conversation_type,
         'is_supplier_conv': conv.conversation_type == 'supplier',
         'is_direct_supplier_conv': conv.conversation_type == 'supplier',
+        'is_allocated': conv.conversation_type in {'supplier', 'executive'},
         'connection_status': conv.connection_status,
         'is_accepted': is_accepted,
         'trusted_customer': bool(getattr(conv, 'trusted_customer', False)),
@@ -240,7 +263,11 @@ def company_conversations_list(request, company_id):
     role = getattr(request.user, 'role', None)
     if role not in {'company', 'admin'} or (role == 'company' and getattr(request.user, 'company_id', None) != company_id):
         return Response({'error': 'Not authorized.'}, status=status.HTTP_403_FORBIDDEN)
-    convs = list(_conv_base_qs().filter(company_id=company_id).exclude(conversation_type='executive').order_by('-updated_at'))
+    convs = list(
+        _conv_base_qs()
+        .filter(company_id=company_id, conversation_type='customer', end_user__isnull=False)
+        .order_by('-updated_at')
+    )
     gmap = _first_company_gallery_map([c.company_id for c in convs], request)
     return Response([_serialize_conversation(c, 'company', request, gallery_map=gmap) for c in convs], status=status.HTTP_200_OK)
 
@@ -250,9 +277,20 @@ def company_executive_conversations_list(request, company_id):
     role = getattr(request.user, 'role', None)
     if role not in {'company', 'admin'} or (role == 'company' and getattr(request.user, 'company_id', None) != company_id):
         return Response({'error': 'Not authorized.'}, status=status.HTTP_403_FORBIDDEN)
-    convs = list(_conv_base_qs().filter(company_id=company_id, conversation_type='executive').order_by('-updated_at'))
+    convs = list(
+        _conv_base_qs()
+        .filter(company_id=company_id, conversation_type__in=['executive', 'supplier'])
+        .order_by('-updated_at')
+    )
     gmap = _first_company_gallery_map([c.company_id for c in convs], request)
-    return Response([_serialize_conversation(c, 'company', request, gallery_map=gmap) for c in convs], status=status.HTTP_200_OK)
+    items = []
+    for c in convs:
+        payload = _serialize_conversation(c, 'company', request, gallery_map=gmap)
+        if c.conversation_type == 'supplier' and payload['supplier_name']:
+            payload['company_name'] = payload['supplier_name']
+            payload['name'] = payload['supplier_name']
+        items.append(payload)
+    return Response(items, status=status.HTTP_200_OK)
 
 
 @api_view(['GET'])
@@ -315,7 +353,8 @@ def conversation_details_view(request, conversation_id=None):
         return Response({'error': 'Conversation not found.'}, status=status.HTTP_404_NOT_FOUND)
     if not _user_can_access_conversation(request.user, conv):
         return Response({'error': 'Not authorized.'}, status=status.HTTP_403_FORBIDDEN)
-    return Response(_serialize_conversation(conv, '', request), status=status.HTTP_200_OK)
+    viewer_role = getattr(request.user, 'role', '') or ''
+    return Response(_serialize_conversation(conv, viewer_role, request), status=status.HTTP_200_OK)
 
 
 @api_view(['GET'])
@@ -331,7 +370,24 @@ def conversation_messages_list(request, conversation_id):
     if mark_read and sender_type:
         ChatMessage.objects.filter(conversation=conv, is_read=False).exclude(sender_type=sender_type).update(is_read=True)
 
-    msgs = ChatMessage.objects.filter(conversation=conv).order_by('id')
+    msgs = list(ChatMessage.objects.filter(conversation=conv).order_by('id'))
+    if conv.conversation_type == 'supplier':
+        latest_response_id = max(
+            (
+                m.id for m in msgs
+                if (m.text_content or '').startswith('[SUPPLIER_ACCEPTED]')
+                or (m.text_content or '').startswith('[SUPPLIER_DECLINED]')
+            ),
+            default=0,
+        )
+        if latest_response_id:
+            msgs = [
+                m for m in msgs
+                if not (
+                    (m.text_content or '').startswith('[SUPPLIER_CONNECTION_REQUEST]')
+                    and m.id < latest_response_id
+                )
+            ]
     return Response([_serialize_message(m, request) for m in msgs], status=status.HTTP_200_OK)
 
 

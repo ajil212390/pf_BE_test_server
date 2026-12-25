@@ -380,6 +380,56 @@ class SupplierTaxonomyAndProductApiTests(SimpleTestCase):
         self.assertEqual(del_res.status_code, 200)
         self.assertEqual(deleted_calls, [55])
 
+    @patch('products.views.supplier_product_views._delete_supplier_media_quietly')
+    @patch('products.views.supplier_product_views._save_supplier_media_file', return_value='supplier_logos/new_logo.png')
+    @patch('products.views.supplier_product_views.SupplierUser.objects.filter')
+    @patch('products.views.supplier_product_views._get_supplier_for_request')
+    def test_supplier_profile_get_and_logo_upload_and_remove(
+        self,
+        mock_get_sup,
+        mock_su_filter,
+        mock_save_logo,
+        mock_del_logo,
+    ):
+        sup = SimpleNamespace(
+            supplierid=1,
+            supplier_name='Ajil Suppliers',
+            supplier_phone='9876543210',
+            supplier_address='Thrissur',
+            supplier_gst='22AAAAA1111A1Z5',
+            supplier_logo_path=None,
+            coins_balance=100,
+            premium_tokens_balance=20,
+            save=MagicMock(),
+        )
+        su = SimpleNamespace(supplier_user_id=1, supplier_user_name='ajilsup')
+        mock_get_sup.return_value = sup
+        mock_su_filter.return_value.first.return_value = su
+
+        client = self._supplier_client()
+        get_res = client.get('/api/update-supplier-profile/')
+        self.assertEqual(get_res.status_code, 200)
+        self.assertEqual(get_res.data['suppliername'], 'Ajil Suppliers')
+        self.assertEqual(get_res.data['supplierlogourl'], '')
+
+        upload = SimpleUploadedFile('logo.png', b'png-bytes', content_type='image/png')
+        post_res = client.post(
+            '/api/update-supplier-profile/',
+            {'supplierlogo': upload},
+            format='multipart',
+        )
+        self.assertEqual(post_res.status_code, 200)
+        self.assertTrue(post_res.data['success'])
+        self.assertEqual(sup.supplier_logo_path, 'supplier_logos/new_logo.png')
+        self.assertIn('/media/supplier_logos/new_logo.png', post_res.data['supplierlogourl'])
+        mock_save_logo.assert_called_once()
+
+        rm_res = client.post('/api/update-supplier-profile/', {'remove_logo': True}, format='json')
+        self.assertEqual(rm_res.status_code, 200)
+        self.assertIsNone(sup.supplier_logo_path)
+        self.assertEqual(rm_res.data['supplierlogourl'], '')
+        mock_del_logo.assert_called_once_with('supplier_logos/new_logo.png')
+
 
 class CompanyStorefrontAndEndUserApiTests(SimpleTestCase):
     def _company_client(self, company_id=1, user_id=1):
@@ -1087,6 +1137,162 @@ class DueDateExtensionApiTests(SimpleTestCase):
         sup_push_data = mock_send_push.call_args_list[2].kwargs['data']
         self.assertEqual(sup_push_data['company_name'], 'Bastian Stores')
         self.assertEqual(sup_push_data['extension_days'], '7')
+
+
+class SupplierConnectionChatTests(SimpleTestCase):
+    def _company_client(self, company_id=1, user_id=1):
+        client = APIClient()
+        client.force_authenticate(
+            user=ApiPrincipal({'role': 'company', 'user_id': user_id, 'company_id': company_id})
+        )
+        return client
+
+    def _supplier_client(self, supplier_id=3, supplier_user_id=3):
+        client = APIClient()
+        client.force_authenticate(
+            user=ApiPrincipal({
+                'role': 'supplier',
+                'user_id': supplier_user_id,
+                'supplier_id': supplier_id,
+                'supplier_user_id': supplier_user_id,
+            })
+        )
+        return client
+
+    @patch('products.views.company_and_store_views.notify_chat_message')
+    @patch('products.views.company_and_store_views.ChatMessage.objects.create')
+    @patch('products.views.company_and_store_views.ChatMessage.objects.filter')
+    @patch('products.views.company_and_store_views.CompanySupplierMap.objects.create')
+    @patch('products.views.company_and_store_views.CompanySupplierMap.objects.filter')
+    @patch('products.views.company_and_store_views.Conversation.objects.select_related')
+    @patch('products.views.company_and_store_views.transaction.atomic', side_effect=lambda: nullcontext())
+    def test_respond_supplier_connection_request_removes_duplicate_request_card(
+        self,
+        mock_atomic,
+        mock_conv_sr,
+        mock_map_filter,
+        mock_map_create,
+        mock_msg_filter,
+        mock_msg_create,
+        mock_notify,
+    ):
+        conv = MagicMock(
+            id=21,
+            company_id=1,
+            company=SimpleNamespace(companyid=1, company_name='Bastian Stores'),
+            supplier_id=3,
+            supplier=SimpleNamespace(supplierid=3, supplier_name='Abc Suppliers'),
+            supplier_user_id=3,
+            supplier_user=SimpleNamespace(supplier_user_id=3, supplier=SimpleNamespace(supplierid=3, supplier_name='Abc Suppliers')),
+            conversation_type='supplier',
+            connection_status='pending',
+        )
+        mock_conv_sr.return_value.filter.return_value.first.return_value = conv
+        mock_map_filter.return_value.order_by.return_value.first.return_value = None
+        mock_map_create.return_value = SimpleNamespace(company_supplier_map_id=9)
+        mock_msg_create.return_value = SimpleNamespace(
+            id=55,
+            text_content='[SUPPLIER_ACCEPTED]\nAbc Suppliers accepted your connection request. You can now add products from their catalog.',
+        )
+
+        res = self._supplier_client(supplier_id=3, supplier_user_id=3).post(
+            '/api/supplier/connection-request/21/respond/',
+            {'action': 'accept'},
+            format='json',
+        )
+        self.assertEqual(res.status_code, 200)
+        mock_msg_filter.return_value.delete.assert_called_once()
+        mock_msg_create.assert_called_once()
+
+    @patch('products.views.chat_views.CompanyImage.objects.filter')
+    @patch('products.views.chat_views._conv_base_qs')
+    def test_company_conversations_and_executives_split_supplier_threads_cleanly(
+        self,
+        mock_conv_qs,
+        mock_gallery_filter,
+    ):
+        mock_gallery_filter.return_value.order_by.return_value = []
+        sup_conv = SimpleNamespace(
+            id=30,
+            company_id=1,
+            company=SimpleNamespace(companyid=1, company_name='Bastian Stores', company_phone='999', company_logo_path=None),
+            end_user_id=None,
+            end_user=None,
+            supplier_id=3,
+            supplier=SimpleNamespace(supplierid=3, supplier_name='Abc Suppliers', supplier_phone='888', supplier_logo_path=None),
+            supplier_user_id=3,
+            supplier_user=SimpleNamespace(supplier_user_id=3, supplier_user_name='abcsup', supplier=None),
+            executive_id=None,
+            executive=None,
+            conversation_type='supplier',
+            connection_status='accepted',
+            trusted_customer=False,
+            updated_at=None,
+            messages=MagicMock(),
+        )
+        sup_conv.messages.order_by.return_value.first.return_value = SimpleNamespace(
+            text_content='[SUPPLIER_ACCEPTED]\nAbc Suppliers accepted your connection request.',
+            audio_file=None,
+            image_file=None,
+            sender_type='supplier',
+        )
+        sup_conv.messages.filter.return_value.exclude.return_value.count.return_value = 1
+        sup_conv.messages.filter.return_value.exists.return_value = False
+        sup_conv.messages.exists.return_value = True
+
+        mock_conv_qs.return_value.filter.return_value.order_by.side_effect = [[], [sup_conv]]
+
+        cust_res = self._company_client().get('/api/chat/conversations/company/1/')
+        self.assertEqual(cust_res.status_code, 200)
+        self.assertEqual(cust_res.data, [])
+
+        exec_res = self._company_client().get('/api/chat/conversations/company/1/executives/')
+        self.assertEqual(exec_res.status_code, 200)
+        self.assertEqual(len(exec_res.data), 1)
+        self.assertEqual(exec_res.data[0]['name'], 'Abc Suppliers')
+        self.assertEqual(exec_res.data[0]['supplier_name'], 'Abc Suppliers')
+        self.assertEqual(exec_res.data[0]['company_name'], 'Abc Suppliers')
+        self.assertTrue(exec_res.data[0]['is_allocated'])
+
+    @patch('products.views.chat_views.ChatMessage.objects.filter')
+    @patch('products.views.chat_views.Conversation.objects.filter')
+    def test_conversation_messages_list_hides_superseded_connection_request(
+        self,
+        mock_conv_filter,
+        mock_msg_filter,
+    ):
+        mock_conv_filter.return_value.first.return_value = SimpleNamespace(
+            id=40,
+            company_id=1,
+            end_user_id=None,
+            end_user=None,
+            supplier_id=3,
+            supplier_user_id=3,
+            executive_id=None,
+            conversation_type='supplier',
+        )
+        req_msg = SimpleNamespace(
+            id=10, conversation_id=40, sender_type='company', message_type='connection_request',
+            text_content='[SUPPLIER_CONNECTION_REQUEST]\nBastian Stores wants to connect.',
+            audio_file=None, image_file=None, duration=None, waveform=None, is_read=True,
+            order_status='accepted', commitment_coins_locked=0, is_customer_confirmed=False,
+            is_pack_confirmed=False, is_coins_refunded=False, is_picked_up=False,
+            pack_confirmed_at=None, expires_at=None, timestamp=None,
+        )
+        acc_msg = SimpleNamespace(
+            id=11, conversation_id=40, sender_type='supplier', message_type='connection_response',
+            text_content='[SUPPLIER_ACCEPTED]\nAbc Suppliers accepted your connection request.',
+            audio_file=None, image_file=None, duration=None, waveform=None, is_read=True,
+            order_status='accepted', commitment_coins_locked=0, is_customer_confirmed=False,
+            is_pack_confirmed=False, is_coins_refunded=False, is_picked_up=False,
+            pack_confirmed_at=None, expires_at=None, timestamp=None,
+        )
+        mock_msg_filter.return_value.order_by.return_value = [req_msg, acc_msg]
+
+        res = self._company_client().get('/api/chat/40/messages/')
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(len(res.data), 1)
+        self.assertEqual(res.data[0]['id'], 11)
 
 
 class FcmTokenAndInitTests(SimpleTestCase):

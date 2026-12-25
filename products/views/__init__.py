@@ -39,6 +39,7 @@ from .supplier_product_views import (
     supplier_my_products,
     supplier_update_delete_my_product,
     units_list,
+    update_supplier_profile_view,
 )
 from .chat_views import (
     company_conversations_list,
@@ -96,6 +97,7 @@ __all__ = [
     'supplier_my_products',
     'supplier_add_my_product',
     'supplier_update_delete_my_product',
+    'update_supplier_profile_view',
     'companies_list',
     'company_detail',
     'company_categories_list',
